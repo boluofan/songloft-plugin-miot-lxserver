@@ -472,6 +472,14 @@ export class PlaylistManager {
   // 元数据占位、只在临播时解析当前首（并预解析后两首）。只在 playWithSongs 的临时队列
   // 上有意义；换队列后由调用方覆盖，旧闭包对未知歌曲返回 '' 即退化为原行为。
   private songUrlResolver: ((song: Song) => Promise<string>) | null = null;
+  // 按曲目登记的懒解析 URL：追加进临时队列的在线歌曲临播前才取直链（签名链接有 TTL）。
+  // 与 songUrlResolver 并存，优先命中这里的逐曲解析器；用于续播补歌这种「队列里后来才加进来」的曲目。
+  private songUrlResolverMap = new Map<Song, () => Promise<string>>();
+  // 单曲播过半仍未被切走时，补同歌手在线歌曲的钩子。由 service 注入（manager 不依赖 OnlineSearcher）。
+  // 只补「只有一首的临时队列」，避免与开播即组队的本地同歌手队列重复；补进来的曲目同样
+  // 走 songUrlResolver 懒解析，故这些曲目的 url 也必须留空。
+  private artistContinuationHook: ((artist: string, signal: () => boolean) => Promise<Song[]>) | null = null;
+  private artistContinuationFired = new Set<number | string>(); // 已触发过补歌的歌曲，避免同一首反复搜
   private pendingTempArtist: string = ''; // 待恢复的临时歌手名（索引就绪后自动恢复）
   private _lastLoadNotFound: boolean = false; // 上次 loadPlaylistSongs 失败是否因歌单不存在(ID 过期)
   private hardStopped: boolean = false; // 上次暂停被设备忽略而升级为 stop：设备端已无媒体上下文，续播需重推 URL
@@ -684,6 +692,72 @@ export class PlaylistManager {
     this.songUrlResolver = fn;
   }
 
+  /** 为单首曲目登记懒解析 URL（补进临时队列的在线歌曲用），临播前才取直链。 */
+  registerSongUrlResolver(song: Song, fn: () => Promise<string>): void {
+    this.songUrlResolverMap.set(song, fn);
+  }
+
+  /**
+   * 注入「单曲播过半 → 补同歌手在线歌曲」的钩子。传 null 关闭。
+   * 钩子拿歌手名与一个存活校验回调：只有当前仍是启动那首歌、播放未被打断时才应继续。
+   * 返回补进来的歌曲（url 留空、由 songUrlResolver 临播前解析）。
+   */
+  setArtistContinuationHook(fn: ((artist: string, signal: () => boolean) => Promise<Song[]>) | null): void {
+    this.artistContinuationHook = fn;
+    this.artistContinuationFired.clear();
+  }
+
+  /**
+   * 进度过半时尝试补同歌手在线歌曲（由 /player/status 的状态采样链路调用）。
+   *
+   * 触发条件严格收窄，避免影响正常歌单/歌手队列：
+   *   - 仅临时队列（playlistId === tempId）且当前队列只有一首 —— 正是「在线单曲播完就停」的场景；
+   *   - 已注册钩子、当前歌有歌手、duration 已知且进度过半；
+   *   - 每首歌只触发一次；playing 态、未 voiceSuspend、未 externalPlayback。
+   * 补歌全程异步且不打断当前播放：失败静默，队列仍是单曲，原有停播行为不变。
+   */
+  checkArtistContinuation(): void {
+    const positionSec = this.getPosition();
+    if (this.externalPlayback || this.state !== 'playing' || this.isVoiceSuspended()) return;
+    if (!this.artistContinuationHook || this.playlistId !== this.tempId) return;
+    if (this.songs.length !== 1) return; // 已有同歌手队列（本地组队）无需再补
+    const song = this.getCurrentSong();
+    if (!song || song.type === 'radio') return;
+    const artist = (song.artist || '').trim();
+    if (!artist || this.artistContinuationFired.has(song.id)) return;
+    if (!(song.duration > 0) || !(positionSec >= song.duration * 0.5)) return;
+
+    this.artistContinuationFired.add(song.id);
+    // 不能用 checkTimerGeneration 判定存活：正常的 startCheckTimer 会再调 stopCheckTimer
+    // 令它自增，导致刚触发的钩子立刻「失效」。切歌/停止分别由歌曲对象与 state 变化拦住。
+    const alive = () =>
+      !this.externalPlayback &&
+      this.state === 'playing' &&
+      this.getCurrentSong() === song;
+
+    this.artistContinuationHook(artist, alive).then((extra) => {
+      if (!alive() || !extra || extra.length === 0) return;
+      const known = new Set(this.songs.map(s => `${s.title}|${s.artist}`).map(String));
+      let added = 0;
+      for (const candidate of extra) {
+        if (!alive()) break;
+        const key = String(`${candidate.title}|${candidate.artist}`);
+        if (known.has(key)) continue;
+        known.add(key);
+        this.songs.push(candidate);
+        added++;
+        if (added >= 10) break;
+      }
+      if (added > 0) {
+        this.totalSongs = this.songs.length;
+        void this.persistState();
+        songloft.log.info(`[PlaylistManager] Artist continuation: appended ${added} online song(s) by "${artist}"`);
+      }
+    }).catch((e) => {
+      songloft.log.warn(`[PlaylistManager] Artist continuation failed for "${artist}": ${String(e)}`);
+    });
+  }
+
   /**
    * 播放预构建的歌曲列表（无需歌单ID）。
    * 用于"播放歌手XX的歌"等场景，将跨歌单收集的歌曲作为虚拟播放列表。
@@ -697,6 +771,10 @@ export class PlaylistManager {
     this.playStartTimeMs = 0;
     this._lastLoadNotFound = false;
     this.pendingTempArtist = '';
+    // 换新队列：丢弃上一条队列的逐曲 URL 解析器与续播钩子，避免旧闭包残留。
+    this.songUrlResolverMap.clear();
+    this.artistContinuationHook = null;
+    this.artistContinuationFired.clear();
 
     if (!songs || songs.length === 0) {
       songloft.log.warn('[PlaylistManager] playWithSongs: empty song list');
@@ -1950,13 +2028,23 @@ export class PlaylistManager {
 
     // 歌手在线歌曲：曲目只有元数据、直链临播才解析。补不上就让后面的 buildSongURL 失败，
     // 由既有的「起播失败 → 跳过下一首」链路兜住，不会卡住整队。
-    if (!song.url && this.songUrlResolver) {
-      const resolvedUrl = await this.songUrlResolver(song).catch((e) => {
-        songloft.log.warn(`[PlaylistManager] Lazy url resolve failed song="${song.title}": ${String(e)}`);
-        return '';
-      });
+    if (!song.url) {
+      const perSong = this.songUrlResolverMap.get(song);
+      const resolvedUrl = perSong
+        ? await perSong().catch((e) => {
+            songloft.log.warn(`[PlaylistManager] Per-song url resolve failed song="${song.title}": ${String(e)}`);
+            return '';
+          })
+        : this.songUrlResolver
+          ? await this.songUrlResolver(song).catch((e) => {
+              songloft.log.warn(`[PlaylistManager] Lazy url resolve failed song="${song.title}": ${String(e)}`);
+              return '';
+            })
+          : '';
       if (resolvedUrl) song.url = resolvedUrl;
-      if (!isCurrent()) return false;
+      if (perSong || this.songUrlResolver) {
+        if (!isCurrent()) return false;
+      }
     }
 
     // 已进入实际起播，先作废这首歌的旧预取，避免稍后超时污染正在播放的歌曲。

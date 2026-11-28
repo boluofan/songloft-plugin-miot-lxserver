@@ -2008,10 +2008,20 @@ export class MusicCommandService {
         const played = await this.onlineSearcher.playSearchResult(
           candidate.song, accountId, deviceId, this.minaService, this.indexingManager, pm,
         );
-        return played ? {
-          songName: candidate.song.title,
-          artist: candidate.song.artist || '',
-        } : null;
+        if (played) {
+          // playSearchResult 内部直接调 pm.playStandaloneSong，不会经过 playStandaloneSong 的
+          // 续播装配：这里补装。整队接管（配置了导入歌单）时队列不止一首，交给宿主自动续播。
+          // 桩对象可能没有 getTotalSongs，保守按单曲处理即可（装不上钩子也不会影响播放）。
+          const total = typeof pm.getTotalSongs === 'function' ? pm.getTotalSongs() : 1;
+          if (total === 1 && (candidate.song.artist || '').trim()) {
+            void this.installArtistContinuation(pm, (candidate.song.artist || '').trim());
+          }
+          return {
+            songName: candidate.song.title,
+            artist: candidate.song.artist || '',
+          };
+        }
+        return null;
       }
     }
   }
@@ -2025,6 +2035,49 @@ export class MusicCommandService {
       playlistName: loc.playlistName,
       songIndex: loc.songIndex,
     };
+  }
+
+  /**
+   * 给临时单曲队列挂上「播过半补同歌手在线歌曲」的钩子。
+   *
+   * 只看内置 lxserver 是否真正可用（enabled + 配了地址）：没启用在线就什么都不做；
+   * 启用后无论是在线搜到的单曲还是曲库里的本地单曲，都走在线搜索补同歌手歌曲。
+   * 不复用 artist_queue_enabled —— 那个开关只管「歌手口令整队播放」，与续播无关。
+   * 补歌走懒解析：钩子返回 url 留空的临时曲目，并为每首登记逐曲解析器，临播前才取直链
+   * （签名链接有 TTL）。在线搜索/解析失败一律静默返回空，manager 保持原单曲播放不变。
+   */
+  private async installArtistContinuation(pm: PlaylistManager, artist: string): Promise<void> {
+    const seedSong = pm.getCurrentSong?.();
+    let onlineReady = false;
+    try {
+      const lx = (await this.configManager.getConfig()).lxserver;
+      onlineReady = lx?.enabled === true && String(lx?.host || '').trim() !== '';
+    } catch (e) {
+      songloft.log.warn('[MusicCommandService] read lxserver config for continuation failed: ' + String(e));
+    }
+    // 读配置期间用户可能已点播新歌：此时不能再给新队列装上旧歌的钩子。
+    if (pm.getCurrentSong?.() !== seedSong) return;
+    // 换新队列时 PlaylistManager 自己会清钩子，这里不必（也不该对测试桩）主动写 null。
+    if (!onlineReady || !artist || typeof pm.setArtistContinuationHook !== 'function') return;
+
+    pm.setArtistContinuationHook(async (name, alive) => {
+      const queue = await this.onlineSearcher.searchArtistQueue(name, { limit: 10, preResolve: 0 });
+      if (!alive() || !queue || queue.items.length === 0) return [];
+      const songs: any[] = queue.items.map((item) => ({
+        id: 0,
+        title: item.title,
+        artist: item.artist || name,
+        album: item.album || '',
+        duration: item.duration || 0,
+        cover_url: item.cover_url || '',
+        url: '', // 临播前才解析；签名直链有 TTL
+        type: 'remote',
+      }));
+      songs.forEach((song, index) => {
+        pm.registerSongUrlResolver(song, () => queue.resolveUrl(index));
+      });
+      return songs;
+    });
   }
 
   /**
@@ -2043,6 +2096,13 @@ export class MusicCommandService {
     if (!ok) {
       songloft.log.error('[MusicCommandService] Failed to play standalone song: ' + standalone.title + ' - ' + standalone.artist);
       return false;
+    }
+
+    // 只有在本地没组到同歌手队列（临时队列仅一首）时，过半补歌才有意义。
+    if (pm.getTotalSongs() === 1 && standalone.type !== 'radio' && (standalone.artist || '').trim()) {
+      void this.installArtistContinuation(pm, (standalone.artist || '').trim());
+    } else {
+      pm.setArtistContinuationHook(null);
     }
 
     songloft.log.info(`[MusicCommandService] 独立歌曲接入临时歌手队列: "${standalone.title}" - ${standalone.artist} id=${standalone.id} type=${standalone.type}`);

@@ -4404,3 +4404,127 @@ test('standalone artist queue: no-import seed stays in memory and its natural en
     manager.cleanup();
   });
 });
+
+// ===== 单曲播过半 → 自动补同歌手在线歌曲 =====
+// 进度由 getPosition() 基于 playStartTimeMs 推算；测试直接回拨该锚点模拟已播进度。
+function setPlayed(manager, songDuration, playedSec) {
+  manager.playStartTimeMs = Date.now() - playedSec / manager.playbackSpeed * 1000;
+}
+
+test('artist continuation: appends same-artist online songs once after half of a standalone song', async () => {
+  await withClock(async () => {
+    const { manager, pushes } = player();
+    const seed = { ...songs[0], artist: '某歌手', type: 'remote', url: 'https://audio.example/seed.mp3' };
+    await manager.playWithSongs([seed], 0, 'order', '单曲: 某歌手');
+    let searchCalls = 0;
+    manager.setArtistContinuationHook(async (artist) => {
+      searchCalls++;
+      assert.equal(artist, '某歌手');
+      return [
+        { ...songs[1], title: '在线A', artist: '某歌手', url: '' },
+        { ...songs[2], title: '在线B', artist: '某歌手', url: '' },
+      ];
+    });
+    assert.equal(manager.getSongs().length, 1);
+    setPlayed(manager, 300, 90); // 30%，未过半
+    manager.checkArtistContinuation();
+    await flush();
+    assert.equal(searchCalls, 0);
+    assert.equal(manager.getSongs().length, 1);
+
+    setPlayed(manager, 300, 150); // 过半
+    manager.checkArtistContinuation();
+    await flush();
+    assert.equal(searchCalls, 1);
+    assert.equal(manager.getSongs().length, 3);
+    assert.deepEqual(manager.getSongs().map(s => s.title), [seed.title, '在线A', '在线B']);
+
+    // 同一首歌再次采样不重复补
+    setPlayed(manager, 300, 160);
+    manager.checkArtistContinuation();
+    await flush();
+    assert.equal(searchCalls, 1);
+    assert.equal(manager.getSongs().length, 3);
+    assert.equal(pushes.length, 1); // 当前播放未被打断
+    manager.cleanup();
+  });
+});
+
+test('artist continuation: does not trigger for multi-song queue or without artist', async () => {
+  await withClock(async () => {
+    const { manager } = player();
+    await manager.playWithSongs([
+      { ...songs[0], artist: '某歌手' },
+      { ...songs[1], artist: '某歌手' },
+    ], 0, 'order', '歌手: 某歌手');
+    let called = 0;
+    manager.setArtistContinuationHook(async () => { called++; return []; });
+    setPlayed(manager, 300, 150);
+    manager.checkArtistContinuation();
+    await flush();
+    assert.equal(called, 0, 'multi-song queue already has artist continuation');
+    manager.cleanup();
+  });
+});
+
+test('artist continuation: stops after user switches song', async () => {
+  await withClock(async () => {
+    const { manager } = player();
+    const seed = { ...songs[0], artist: '某歌手', type: 'remote', url: 'https://audio.example/seed.mp3' };
+    await manager.playWithSongs([seed], 0, 'order', '单曲: 某歌手');
+    const gate = deferred();
+    manager.setArtistContinuationHook(async (artist, alive) => {
+      const extra = await gate.promise;
+      return alive() ? extra : [];
+    });
+    setPlayed(manager, 300, 150);
+    manager.checkArtistContinuation();
+    // 钩子仍在等待时用户切走：歌曲对象变化，alive() 失效
+    await manager.playWithSongs([{ ...songs[2], artist: '别的歌手' }], 0, 'order', '单曲: 别的歌手');
+    gate.resolve([{ ...songs[1], title: seed.title, artist: '某歌手', url: '' }]);
+    await flush();
+    assert.equal(manager.getSongs().length, 1); // 切歌后队列未追加
+    manager.cleanup();
+  });
+});
+
+test('artist continuation: dedups an already-queued title', async () => {
+  await withClock(async () => {
+    const { manager } = player();
+    const seed = { ...songs[0], title: '同一首', artist: '某歌手', type: 'remote', url: 'https://audio.example/seed.mp3' };
+    await manager.playWithSongs([seed], 0, 'order', '单曲: 某歌手');
+    manager.setArtistContinuationHook(async () => [
+      { ...songs[1], title: seed.title, artist: '某歌手', url: '' },
+      { ...songs[2], title: '新歌', artist: '某歌手', url: '' },
+    ]);
+    setPlayed(manager, 300, 150);
+    manager.checkArtistContinuation();
+    await flush();
+    assert.deepEqual(manager.getSongs().map(s => s.title), ['同一首', '新歌']);
+    manager.cleanup();
+  });
+});
+
+test('artist continuation: appended song resolves its url lazily at play time', async () => {
+  await withClock(async () => {
+    const { manager, pushes } = player();
+    const seed = { ...songs[0], artist: '某歌手', type: 'remote', url: 'https://audio.example/seed.mp3' };
+    await manager.playWithSongs([seed], 0, 'order', '单曲: 某歌手');
+    manager.setArtistContinuationHook(async () => {
+      const extra = { ...songs[1], title: '在线A', artist: '某歌手', url: '' };
+      manager.registerSongUrlResolver(extra, async () => 'https://audio.example/lazy.mp3');
+      return [extra];
+    });
+    setPlayed(manager, 300, 150);
+    manager.checkArtistContinuation();
+    await flush();
+    const extra = manager.getSongs()[1];
+    assert.equal(extra.url, '', 'url stays empty until play time');
+    // 模拟切到补进来的歌：应经逐曲解析器补直链后起播
+    await manager.playAtIndex(1);
+    await flush();
+    assert.equal(manager.getSongs()[1].url, 'https://audio.example/lazy.mp3');
+    assert.ok(pushes.some(u => u.includes('lazy.mp3')));
+    manager.cleanup();
+  });
+});

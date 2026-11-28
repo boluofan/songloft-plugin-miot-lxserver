@@ -234,6 +234,10 @@ export async function resolvePlayerStatus(
 ): Promise<Record<string, any>> {
   const manager = await playlistManagerMap.getOrCreate(account_id, device_id);
   const key = account_id + ":" + device_id;
+  // 状态请求（HTTP + WS 共用）是稳定的采样点：单曲播过半且用户未切走时，补同歌手在线歌曲。
+  // 内部有严格守卫（临时单曲队列/playing/同一首/每首一次），失败静默，不影响状态返回。
+  // 可选调用：老构建或测试桩的 manager 可能没有该能力。
+  manager.checkArtistContinuation?.();
   const localStatus = manager.getStatus();
   const cached = deviceStatusCache.get(key);
   const revision = manager.getPlaybackRevision();
