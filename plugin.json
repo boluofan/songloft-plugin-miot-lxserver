@@ -26,9 +26,9 @@
     "/dlna"
   ],
   "updateUrl": "https://raw.githubusercontent.com/boluofan/songloft-plugin-miot-lxserver/lxserver/plugin.json",
-  "download_url": "https://github.com/boluofan/songloft-plugin-miot-lxserver/releases/download/v1.1.8/miot.jsplugin.zip",
-  "entryHash": "714941e66907138fd655ea769ca26a8d1164e1599d62c3dfa7d52e76398be953",
-  "zipHash": "09b18ad56cb7840581872b5f47d4ae19488e913dabcfc42ff4550b61afa27b51",
-  "releaseSource": "e41fbb397ed24346b41436046fa65539e1c9af8c",
+  "download_url": "https://github.com/boluofan/songloft-plugin-miot-lxserver/releases/download/v1.1.9/miot.jsplugin.zip",
+  "entryHash": "588fad77f6a02c0962c7c2b480cbaa8aacaba33ea5b438d2f6d7be7fea496a4b",
+  "zipHash": "6727420222214de9e9c4355befa4571629bb5d193ff8a62a58fa5483825259a2",
+  "releaseSource": "05ce50fb44a6cf18f6576486fc6a26a6c3bf830a",
   "staticHash": false
 }
