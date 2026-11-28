@@ -1425,6 +1425,11 @@ export class MusicCommandService {
 
     pm.setAnnounceOnSongChange(true);
     const ok = await pm.playWithSongs(fullSongs as any, startIndex, 'random', '歌手: ' + cleanArtist, cleanArtist, undefined, undefined, artistCredit);
+    if (ok && fullSongs.length === 1) {
+      // 名录里只有一首：先播本地这首，播过半且用户没切歌时再用在线搜索补同歌手歌曲。
+      // 复用单曲续播钩子（懒解析直链、切歌即失效）；在线未启用时 install 内部直接跳过。
+      void this.installArtistContinuation(pm, cleanArtist);
+    }
     if (!ok) {
       songloft.log.error(`[MusicCommandService] play_artist failed for "${cleanArtist}"`);
       return null;

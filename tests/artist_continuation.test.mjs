@@ -34,6 +34,7 @@ function fixture(t, lx) {
   const pm = {
     getCurrentSong: () => seed,
     setAnnounceOnSongChange() {},
+    prepareForNewPlayback() {},
     playStandaloneSong: async () => true,
     getTotalSongs: () => 1,
     setArtistContinuationHook: (fn) => { hook = fn; },
@@ -89,6 +90,33 @@ test('曲库里的本地单曲也装钩子，过半时用在线搜索补同歌�
   h.engine.onlineSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
   assert.deepEqual(await h.hook()('某歌手', () => true), []);
   assert.equal(searched, '某歌手');
+});
+
+test('歌手口令本地仅一首时先播本地歌，并补装在线续播钩子', async t => {
+  const h = fixture(t, online);
+  h.engine.cancelPendingResume = () => {};
+  h.engine.playlistManagerMap = { getOrCreate: async () => h.pm };
+  h.engine.indexingManager = {
+    waitForPlaylistCache: async () => {},
+    waitForReady: async () => true,
+    resolveArtistSongs: async () => [{ id: 7, title: '唯一一首', artist: '某歌手', url: 'http://host/song/7/play', duration: 300 }],
+    resolveArtistCredit: async () => '某歌手',
+  };
+  h.engine.onlineSearcher = { searchArtistQueue: async () => null };
+  h.engine.minaService = { textToSpeech: async () => {} };
+  const onlySong = { ...h.seed, id: 7, title: '唯一一首' };
+  h.pm.getCurrentSong = () => onlySong;
+  let queued = 0;
+  h.pm.playWithSongs = async () => { queued++; return true; };
+  const played = await h.engine.executePlayArtist('某歌手', 'acct', 'dev');
+  assert.equal(queued, 1, '本地一首也照常组队播放');
+  assert.equal(played?.songName, '唯一一首');
+  await flush();
+  assert.equal(typeof h.hook(), 'function');
+  let searched = '';
+  h.engine.onlineSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
+  await h.hook()('某歌手', () => true);
+  assert.equal(searched, '某歌手', '钩子按歌手名走在线搜索');
 });
 
 test('在线搜索结果走 playSearchResult 后也会补装续播钩子', async t => {
