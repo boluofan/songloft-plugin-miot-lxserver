@@ -66,14 +66,17 @@ export class VoiceDispatcher {
     }
     if (!current())
       return;
-    const fixed = await this.music.fixedControlType?.(text, config.enabled && ['queued', 'preparing', 'generating', 'speaking', 'resuming'].includes(active.phase));
-    if (fixed || await this.music.hasFixedControl(text)) {
-      traceConversation(message, `固定控制：${fixed || '规则匹配'}`);
-      if (!current())
+    // 延时/条件控制与歌手多义表达先交给 AI，避免入口处被泛化控制词短路成立即执行。
+    if (!await this.music.shouldPreferAI?.(text)) {
+      const fixed = await this.music.fixedControlType?.(text, config.enabled && ['queued', 'preparing', 'generating', 'speaking', 'resuming'].includes(active.phase));
+      if (fixed || await this.music.hasFixedControl(text)) {
+        traceConversation(message, `固定控制：${fixed || '规则匹配'}`);
+        if (!current())
+          return;
+        await this.chat.cancel(account, device, true, false);
+        await this.music.handleMessage(message, { deferResume: true, current });
         return;
-      await this.chat.cancel(account, device, true, false);
-      await this.music.handleMessage(message, { deferResume: true, current });
-      return;
+      }
     }
     const trigger = config.trigger_words
       .filter((word) => text.startsWith(word))

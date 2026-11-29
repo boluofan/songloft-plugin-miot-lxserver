@@ -248,10 +248,41 @@ for (const [name, chat, active] of [
   ['followup', { enabled: true, followup_enabled: true }, { followup_until: Date.now() + 60000 }],
   ['answer in progress with fallback', { enabled: true, fallback_enabled: true }, { phase: 'speaking' }],
 ]) {
-  test(`non-music request still reaches configured chat: ${name}`, async t => {
-    const f = fixture(t, { chat, active });
-    await f.dispatcher.dispatch(conversation('现在几点啦'), '现在几点啦', () => true);
-    assert.deepEqual(f.speech, []);
-    assert.deepEqual(f.events, ['chat']);
-  });
+test(`non-music request still reaches configured chat: ${name}`, async t => {
+  const f = fixture(t, { chat, active });
+  await f.dispatcher.dispatch(conversation('现在几点啦'), '现在几点啦', () => true);
+  assert.deepEqual(f.speech, []);
+  assert.deepEqual(f.events, ['chat']);
+});
+
+test('delayed stop phrasing goes through AI before the local stop command', async t => {
+  const f = fixture(t);
+  const query = '我困了希望十分钟之后停止播放';
+  const executed = [];
+  f.engine.executeAIResult = async result => { executed.push({ ai: result.action }); };
+  f.engine.executeCommand = async result => { executed.push({ local: result.command.type }); return null; };
+  const analysis = { action: 'sleep_timer', params: { duration: 10 }, confidence: 'high' };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify(analysis) } }] }));
+  await f.dispatcher.dispatch(conversation(query), query, () => true);
+  assert.deepEqual(executed, [{ ai: 'sleep_timer' }]);
+});
+
+test('delayed stop phrasing never triggers an immediate stop when AI is unavailable', async t => {
+  const f = fixture(t, { ai: { enabled: false } });
+  const executed = [];
+  f.engine.executeCommand = async result => { executed.push(result.command.type); return null; };
+  await f.engine.handleMessage(conversation('我困了希望十分钟之后停止播放'));
+  assert.deepEqual(executed, []);
+});
+
+test('descriptive artist phrasing prefers AI over local keyword matching', async t => {
+  const f = fixture(t);
+  const query = '播放歌手周杰伦的热门歌曲';
+  const executed = [];
+  f.engine.executeAIResult = async result => { executed.push(result.action); };
+  const analysis = { action: 'play_artist', params: { name: '周杰伦' }, confidence: 'high' };
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify(analysis) } }] }));
+  await f.dispatcher.dispatch(conversation(query), query, () => true);
+  assert.deepEqual(executed, ['play_artist']);
+});
 }

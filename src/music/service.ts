@@ -328,7 +328,36 @@ export class MusicCommandService {
     songloft.log.info(`[MusicCommandService] [Rule] Matching query="${query}"`);
     const ruleResult = await this.matchRuleCommand(query);
     if (options.current?.() === false) return false;
-    const fixedResult = ruleResult && FIXED_CONTROL_COMMAND_TYPES.has(ruleResult.command.type) ? ruleResult : null;
+    // 语义优先：延时/条件控制（如「十分钟之后停止播放」）和多义歌手表达，若让本地泛化
+    // 控制词（停止、下一首等）先命中，会把延时意图误当成立即执行。AI 可用时先解析这类
+    // 口令；AI 不可用时禁用本地固定控制，宁可交还原生也不误停。
+    const aiFirst = this.prefersAIFirst(query);
+    let aiFirstAttempted = false;
+    if (aiFirst) {
+      const aiConfig = await this.configManager.getAIConfig();
+      if (options.current?.() === false) return false;
+      aiFirstAttempted = true;
+    if (!aiFirstAttempted && this.aiAnalysisAvailable(aiConfig)) {
+      const aiResult = await this.aiAnalyzer.analyze(query, aiConfig, options.current, JSON.stringify([accountId, msg.device_id]));
+        if (options.current?.() === false) return false;
+        if (aiResult) {
+          this.noteAIHealth(true);
+          traceConversation(msg, `AI 优先分析：${aiResult.action}（${aiResult.confidence}）；参数：${JSON.stringify(aiResult.params)}`);
+          songloft.log.info(`[MusicCommandService] [AI-first] → action=${aiResult.action} confidence=${aiResult.confidence}`);
+          if (aiResult.confidence !== 'low' && aiResult.action !== 'unknown') {
+            await this.executeAIResult(aiResult, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content });
+            return true;
+          }
+        } else {
+          this.noteAIHealth(false);
+        }
+        songloft.log.info('[MusicCommandService] [AI-first] 未得到明确结果，跳过本地固定控制，交还原生');
+      }
+    }
+    // AI 优先类别下只放行本地「精确」定时规则；泛化控制词（停止、下一首等）必须禁用，
+    // 否则「十分钟之后停止播放」仍会被 stop 的「停止播放」抢先。
+    const preciseTimerRule = ruleResult && ['sleep_timer', 'cancel_sleep_timer', 'query_sleep_timer'].includes(ruleResult.command.type);
+    const fixedResult = (!aiFirst || preciseTimerRule) && ruleResult && FIXED_CONTROL_COMMAND_TYPES.has(ruleResult.command.type) ? ruleResult : null;
     if (fixedResult) {
       traceConversation(msg, `固定规则：${fixedResult.command.type} / ${fixedResult.keyword}`);
       songloft.log.info(`[MusicCommandService] [Rule] → Matched fixed control: type=${fixedResult.command.type} keyword="${fixedResult.keyword}" argument="${fixedResult.argument}"`);
@@ -428,6 +457,24 @@ export class MusicCommandService {
    * AI 是否可用于本次解析：配置完整且未在失败熔断期。
    * 「已验证通过」没有持久化状态，改用配置完整性 + 运行时熔断保证失败时能回退本地。
    */
+  /** 入口与内部链路共用同一判据，避免两处口径不一致。 */
+  shouldPreferAI(query: string): boolean {
+    return this.prefersAIFirst(query);
+  }
+
+  /**
+   * 语义优先类别：带延时/条件语义的控制，以及歌手类多义表达。
+   * 本地泛化控制词（如「停止」「下一首」）会截走这类口令的真实意图，
+   * 例如「我困了希望十分钟之后停止播放」被当成立即停止。
+   */
+  private prefersAIFirst(query: string): boolean {
+    const text = query.trim();
+    const delay = /(分钟|小时|秒钟|分|秒)\s*(之?后|以后|过后)|定时|倒计时|(首|首歌|曲)\s*(之?后|后|就)|再听.{0,6}首|稍后|一会儿后/;
+    const action = /(停止|暂停|关闭|关机|关掉|结束|退出|取消|停)/;
+    if (delay.test(text) && action.test(text)) return true;
+    return /歌手/.test(text);
+  }
+
   private aiAnalysisAvailable(config: AIConfig): boolean {
     // api_url/api_key 的完整性仍由 AIAnalyzer.analyze 判定（缺配置时它返回 null，
     // 会走 noteAIHealth(false) 与本地兜底），这里只管开关和熔断，避免两处重复判定。
