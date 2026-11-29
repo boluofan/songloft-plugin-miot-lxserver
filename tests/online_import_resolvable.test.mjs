@@ -23,6 +23,7 @@ const load = loader({
   '../types': {},
 });
 const { OnlineSearcher } = load('../src/voicecmd/online_searcher.ts');
+const { LxQueueSearcher } = load('../src/voicecmd/lx_queue_searcher.ts');
 const { PLUGIN_ENTRY_PATH } = load('../src/lxserver/ref.ts');
 
 const lxConfig = (overrides = {}) => ({
@@ -105,7 +106,7 @@ function fixture(t, { lx = lxConfig(), noImport = false, imported = { id: 9 }, e
     return jsonResp([]);
   });
 
-  const searcher = new OnlineSearcher({
+  const configManager = {
     getConfig: async () => ({
       external_search_enabled: false,
       external_search_timeout: 2,
@@ -113,8 +114,10 @@ function fixture(t, { lx = lxConfig(), noImport = false, imported = { id: 9 }, e
       external_search_no_import: noImport,
       lxserver: lx,
     }),
-  });
-  return { searcher, requests };
+  };
+  const searcher = new OnlineSearcher(configManager);
+  const queueSearcher = new LxQueueSearcher(configManager);
+  return { searcher, queueSearcher, requests };
 }
 
 const fakeMina = () => {
@@ -219,8 +222,8 @@ test('直链不入库：不可播格式仍走转码代理（保留原行为）',
 });
 
 test('歌手队列入库模式：整队带引用返回，完全不解析直链', async t => {
-  const { searcher, requests } = fixture(t, { noImport: false, lx: lxConfig({ sources: ['wy'] }) });
-  const queue = await searcher.searchArtistQueue('邓紫棋', { limit: 10, importMode: true });
+  const { searcher, queueSearcher, requests } = fixture(t, { noImport: false, lx: lxConfig({ sources: ['wy'] }) });
+  const queue = await queueSearcher.searchArtistQueue('邓紫棋', { limit: 10, importMode: true });
   assert.ok(queue);
   assert.equal(queue.mode, 'import');
   assert.equal(queue.items.length, 5);
@@ -242,7 +245,7 @@ test('歌手队列入库模式：整队带引用返回，完全不解析直链',
 });
 
 test('歌手队列直推模式：仍是懒解析，mode=push 且首批只解析 2 首', async t => {
-  const { searcher, requests } = fixture(t, { noImport: true, lx: lxConfig({ sources: ['wy'] }) });
+  const { queueSearcher: searcher, requests } = fixture(t, { noImport: true, lx: lxConfig({ sources: ['wy'] }) });
   const queue = await searcher.searchArtistQueue('邓紫棋', { limit: 10, preResolve: 2 });
   assert.ok(queue);
   assert.equal(queue.mode, 'push');

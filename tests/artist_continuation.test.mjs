@@ -61,7 +61,7 @@ test('在线未配置地址时不装续播钩子', async t => {
 test('启用在线即装钩子，不要求歌手队列开关；本地单曲同样走在线搜索', async t => {
   const h = fixture(t, online);
   let searched = '';
-  h.engine.onlineSearcher = {
+  h.engine.queueSearcher = {
     searchArtistQueue: async (name) => {
       searched = name;
       return { items: [{ title: '在线A', artist: name }], resolveUrl: async () => 'https://audio.test/a.mp3' };
@@ -77,7 +77,7 @@ test('启用在线即装钩子，不要求歌手队列开关；本地单曲同�
 
 test('曲库里的本地单曲也装钩子，过半时用在线搜索补同歌手歌曲', async t => {
   const h = fixture(t, online);
-  h.engine.onlineSearcher = { searchArtistQueue: async () => null };
+  h.engine.queueSearcher = { searchArtistQueue: async () => null };
   const played = await h.engine.playStandaloneSong(
     { id: 42, title: '曲库歌', artist: '某歌手', url: 'http://host/song/42/play', type: 'remote', duration: 300 },
     h.pm,
@@ -87,7 +87,7 @@ test('曲库里的本地单曲也装钩子，过半时用在线搜索补同歌�
   assert.equal(typeof h.hook(), 'function');
   // 钩子内部不看种子歌来源，统一按歌手名走在线搜索。
   let searched = '';
-  h.engine.onlineSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
+  h.engine.queueSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
   assert.deepEqual(await h.hook()('某歌手', () => true), []);
   assert.equal(searched, '某歌手');
 });
@@ -102,7 +102,7 @@ test('歌手口令本地仅一首时先播本地歌，并补装在线续播钩�
     resolveArtistSongs: async () => [{ id: 7, title: '唯一一首', artist: '某歌手', url: 'http://host/song/7/play', duration: 300 }],
     resolveArtistCredit: async () => '某歌手',
   };
-  h.engine.onlineSearcher = { searchArtistQueue: async () => null };
+  h.engine.queueSearcher = { searchArtistQueue: async () => null };
   h.engine.minaService = { textToSpeech: async () => {} };
   const onlySong = { ...h.seed, id: 7, title: '唯一一首' };
   h.pm.getCurrentSong = () => onlySong;
@@ -114,7 +114,7 @@ test('歌手口令本地仅一首时先播本地歌，并补装在线续播钩�
   await flush();
   assert.equal(typeof h.hook(), 'function');
   let searched = '';
-  h.engine.onlineSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
+  h.engine.queueSearcher.searchArtistQueue = async (name) => { searched = name; return null; };
   await h.hook()('某歌手', () => true);
   assert.equal(searched, '某歌手', '钩子按歌手名走在线搜索');
 });
@@ -124,8 +124,8 @@ test('在线搜索结果走 playSearchResult 后也会补装续播钩子', async
   h.engine.pending = true;
   h.engine.onlineSearcher = {
     playSearchResult: async () => { h.engine.pending = false; return true; },
-    searchArtistQueue: async () => null,
   };
+  h.engine.queueSearcher = { searchArtistQueue: async () => null };
   h.pm.getTotalSongs = () => 1;
   const candidate = { source: 'external_search', song: { title: '搜到的歌', artist: '某歌手' } };
   const played = await h.engine.playSongCandidate(candidate, h.pm, '搜到的歌', '搜到的歌', 'acct', 'dev');

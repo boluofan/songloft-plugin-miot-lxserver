@@ -4,7 +4,7 @@
 /// <reference types="@songloft/plugin-sdk" />
 
 import { MinaService } from '../service/service';
-import { getHostAPIBaseUrl, getHostBaseUrl } from '../utils/http';
+import { getHostAPIBaseUrl } from '../utils/http';
 import { URLBuilder, playbackOptionsOf } from '../player/url_builder';
 import { ConfigManager } from '../config/manager';
 import { IndexingManager } from '../indexing/manager';
@@ -13,22 +13,10 @@ import type { ExternalSearchSource } from '../types';
 import type { PlaylistManager } from '../player/manager';
 import { LxServerProvider } from '../lxserver/provider';
 import type { LXMissReason } from '../lxserver/provider';
-import type { LXAlbumQueue, LXArtistQueue, LXChartQueue, LXQueueItem } from '../lxserver/provider';
-import { PLUGIN_ENTRY_PATH, buildSongRef, buildToponeRef, isOwnSongRef, toponeDedupKey } from '../lxserver/ref';
+import { PLUGIN_ENTRY_PATH, buildToponeRef, isOwnSongRef, toponeDedupKey } from '../lxserver/ref';
 import type { ToponeSongRef } from '../lxserver/ref';
 import { createProviderCache } from '../lxserver/provider_cache';
-
-/**
- * 直链里的临时签名/鉴权参数名（小写）。命中即视为「签名链」：音箱端直连这些 CDN 常失败，
- * 需服务端 /api/v1/proxy 代拉。覆盖常见音源签名参数，新增音源只需往这里加名字。
- * 注意不放通用无意义参数（如 t/ts/_），避免误伤带普通时间戳的可直连裸链。
- */
-const SIGNED_URL_PARAMS = new Set([
-  'vkey', 'guid', 'authkey', 'auth_key', 'token', 'accesstoken', 'access_token',
-  'sign', 'signature', 'secretkey', 'secret_key', 'uin',
-  'expires', 'expire', 'expiretime', 'expire_time', 'deadline',
-  'x-cos-security-token', 'x-amz-security-token', 'temp-token', 'tempkey',
-]);
+import { resolveDirectPushUrl } from './direct_url';
 
 // 外部搜索 API 请求体
 interface SearchOneRequest {
@@ -59,32 +47,6 @@ export interface OnlineSearchDiagnosis {
   result: OnlineSearchResult | null;
   reason: string;
 }
-
-/**
- * 歌手在线歌曲（仅内置 lxserver）。
- *
- * 首播只等前 `preResolve` 首的直链：artistSongs 约 1.7~2s，逐首解析 10 首会把首播推迟到
- * 数秒，所以其余曲目先拿元数据占位，等真的快播到它们时再解析（见 resolveUrl 的 lookahead）。
- */
-export interface OnlineArtistQueue {
-  /** 实际命中的歌手名 */
-  artistName: string;
-  /** 该歌手在源上的可用歌曲总数（未按 limit 截断），仅用于日志 */
-  total: number;
-  /**
-   * 队列形态：
-   *   - 'push'   ：不入库直推，items 的 url 由 peekUrl/resolveUrl 按需补（懒解析）
-   *   - 'import' ：入库成解析型，items 带 plugin_entry_path + source_data，播放时由宿主解析
-   */
-  mode: 'push' | 'import';
-  /** 队列（顺序即热门度）。'push' 模式 url 不填充，走懒解析；'import' 模式 url 恒为空。 */
-  items: OnlineSearchResult[];
-  /** 已解析好的音箱可播 URL；未解析（或 'import' 模式）返回 '' */
-  peekUrl: (index: number) => string;
-  /** 懒解析第 index 首，返回音箱可播 URL（'import' 模式返回 ''，由宿主解析） */
-  resolveUrl: (index: number) => Promise<string>;
-}
-
 
 // 外部搜索 API 响应
 interface SearchOneResponse {
@@ -125,15 +87,6 @@ interface RemoteSongsResponse {
     dedup_key: string;
   }>;
 }
-
-/**
- * 直推模式的直链缓存有效期。
- *
- * 直链是签名 CDN，解析那一刻开始倒计时（通常几分钟到半小时）。队列预解析 + lookahead 会把
- * 后几首的直链提前拿到手，若用户中途长时间暂停再恢复，手里那条可能已经过期，表现为「起播失败」。
- * 5 分钟是个保守值：既避免每次起播都重新解析，又不至于拿着将死的链接去播。
- */
-export const DIRECT_URL_TTL_MS = 5 * 60_000;
 
 /**
  * 在线歌曲搜索器
@@ -207,88 +160,6 @@ export class OnlineSearcher {
     }
     const pluginToken = await songloft.plugin.getToken();
     return `Bearer ${pluginToken}`;
-  }
-
-  /**
-   * 判断直链是否音箱可直接播放。音箱（player_play_url）只可靠播放 mp3；
-   * webm/opus/ogg/flac/mka/mkv/m4a/wav 等需经 songloft 转码代理（/proxy/transcode）。
-   * 判据：URL 的 mime 查询参数（youtube CDN 带 mime=audio/webm）优先，否则看扩展名。
-   */
-  private isSpeakerPlayableUrl(rawUrl: string): boolean {
-    let u: URL;
-    try {
-      u = new URL(rawUrl);
-    } catch {
-      return false;
-    }
-    const mime = (u.searchParams.get('mime') || '').toLowerCase();
-    if (mime === 'audio/mpeg' || mime === 'audio/mp3') return true;
-    if (mime.startsWith('audio/')) return false; // webm/opus/ogg/flac/mp4/aac/mka 等
-    const ext = (u.pathname.split('.').pop() || '').toLowerCase();
-    return ext === 'mp3'; // 无 mime（如 go-music-dl 的 .mp3 直链）→ 仅 .mp3 直推
-  }
-
-  /**
-   * 直链是否带临时签名/鉴权参数。签名 CDN 直链（如 *.mp3?vkey=...&guid=...）在插件侧能解析、
-   * 但音箱端直连往往拉不到（实测 status=2/position=0，与格式/会员无关），需交给服务端代拉。
-   * 用「URL 含签名参数」而非音源别名做判据：同一音源不同 API 源返回的链形态不同（有的裸链可直连），
-   * 且签名与否才是决定音箱能否直连的本质。
-   */
-  private hasSignedQuery(rawUrl: string): boolean {
-    // 不用 searchParams.keys()：宿主 QuickJS 的 URLSearchParams polyfill 只实现了
-    // get/set/has/getAll/toString，没有 keys/entries/Symbol.iterator。迭代器在运行时抛
-    // TypeError，被 catch 吞掉后签名检测恒为 false，签名链会被当裸链直推导致音箱拉不到流。
-    // 直接切 query string 取参数名，Node 与 QuickJS 行为一致。
-    const q = rawUrl.indexOf('?');
-    if (q < 0) return false;
-    const hash = rawUrl.indexOf('#', q);
-    const query = hash < 0 ? rawUrl.slice(q + 1) : rawUrl.slice(q + 1, hash);
-    for (const part of query.split('&')) {
-      if (!part) continue;
-      const eq = part.indexOf('=');
-      const rawKey = eq < 0 ? part : part.slice(0, eq);
-      let key = rawKey;
-      try { key = decodeURIComponent(rawKey); } catch { /* 保留原样 */ }
-      if (SIGNED_URL_PARAMS.has(key.toLowerCase())) return true;
-    }
-    return false;
-  }
-
-  /**
-   * 解析 no-import 直推 URL，分三种情况：
-   *   1. 格式不可播（webm/opus 等）→ /api/v1/proxy/transcode 服务端转码成 mp3；
-   *   2. 格式可播（mp3）但带签名参数 → /api/v1/proxy 服务端纯转发（服务端代拉，绕开音箱直连 CDN 失败）；
-   *   3. 裸 mp3 无签名 → 原样直推。
-   *
-   * 用 server_host（音箱可达地址）而非 loopback 的 getHostAPIBaseUrl。access_token 必须是首个
-   * 查询参数——部分音箱固件会把 URL 里的 & 替换为空格，导致后续参数被合并进 token 值
-   * （见 url_builder.ts 同款处理）。URLSearchParams 按 set 顺序输出，故先 set access_token；
-   * url 值会被自动 percent-encode，签名直链里的 & 不会污染参数分隔。
-   */
-  private async resolveDirectPushUrl(directUrl: string, duration?: number): Promise<string> {
-    const playable = this.isSpeakerPlayableUrl(directUrl);
-    const signed = this.hasSignedQuery(directUrl);
-    // 裸、可播、无签名：直推，不额外绕服务端
-    if (playable && !signed) return directUrl;
-
-    const base = await getHostBaseUrl(); // 音箱可达地址（server_host），非 loopback 的 getHostAPIBaseUrl
-    if (!base) {
-      // server_host 未配：无法构造代理 URL，回退原样（签名链大概率播不出，但不构造坏 URL）
-      songloft.log.warn('[OnlineSearcher] server_host 未配置，无法走服务端代理，原样直推（可能无法播放）');
-      return directUrl;
-    }
-    const token = await songloft.plugin.getToken();
-    const params = new URLSearchParams();
-    params.set('access_token', token); // 必须第一
-    params.set('url', directUrl);
-    if (!playable) {
-      // 格式不可解码：ffmpeg 实时转码（不入库不落盘）
-      params.set('format', 'mp3');
-      if (duration && duration > 0) params.set('duration', String(duration));
-      return `${base}/api/v1/proxy/transcode?${params.toString()}`;
-    }
-    // 格式可播但带签名：服务端纯转发代拉（保 mp3 原样，不转码）
-    return `${base}/api/v1/proxy?${params.toString()}`;
   }
 
   /**
@@ -412,255 +283,6 @@ export class OnlineSearcher {
     const url = (hit?.url || '').trim();
     if (url.startsWith('http://') || url.startsWith('https://')) return url;
     throw new Error(`外部源解析失败:${keyword}`);
-  }
-
-  /**
-   * 歌手在线歌曲：只用内置 lxserver 搜「该歌手的多首热门歌」，供「播放歌手X」在本地
-   * 没有该歌手时整队播放。外部 topone 源不参与（保持原先 top-1 单曲语义）。
-   *
-   * 延迟策略（懒解析）：
-   *   1. 歌手搜索 + artistSongs 一次拿全量元数据（~2s），只解析前 preResolve 首直链；
-   *   2. 真正播放到第 N 首时才解析第 N 首，并顺势预解析下一首（lookahead，深度 1），
-   *      于是每首的解析都藏在上一首的播放时间里，首播等待从「N 首之和」降到「2 首」。
-   */
-  async searchArtistQueue(
-    artistName: string,
-    opts?: { limit?: number; preResolve?: number; importMode?: boolean },
-  ): Promise<OnlineArtistQueue | null> {
-    const name = (artistName || '').replace(/\s+/g, ' ').trim();
-    if (!name) return null;
-
-    const provider = await this.getLxProvider();
-    if (!provider || !provider.isConfigured()) return null;
-
-    // importMode：整队入库成「解析型」，播放时宿主回调 /api/music/url 现解析。
-    // 这种模式下不需要任何直链，所以 preResolve 强制为 0 —— 否则会白解析 10 首。
-    const importMode = opts?.importMode === true;
-    const limit = Math.max(1, Math.min(20, opts?.limit ?? 10));
-    const preResolve = importMode ? 0 : Math.max(1, Math.min(limit, opts?.preResolve ?? 2));
-    let queue: LXArtistQueue | null;
-    try {
-      queue = await provider.artistQueue(name, limit, preResolve);
-    } catch (e) {
-      songloft.log.warn('[OnlineSearcher] lxserver artist queue error: ' + String(e));
-      return null;
-    }
-    if (!queue || queue.items.length === 0) return null;
-
-    return this.buildLxQueue(queue, {
-      importMode,
-      preResolve,
-      label: queue.artistName,
-      artistFallback: queue.artistName,
-      kind: 'artist',
-    });
-  }
-
-  /**
-   * 在线队列的懒解析核心（歌手队列 / 榜单队列共用）。
-   *
-   * 直链是签名 CDN，解析那一刻开始倒计时：带解析时刻做 TTL 判定（过期必须重解析），
-   * inflight 去重避免同一首并发解析，lookahead 解析 i 时只预取 i+1（不递归，避免预太早拿过期链）。
-   * importMode 下不解析任何直链（宿主回调现取），首批失败返回 null 让上层回退。
-   */
-  private async createQueueResolver(
-    items: LXQueueItem[],
-    importMode: boolean,
-    preResolve: number,
-  ): Promise<{
-    peekUrl: (index: number) => string;
-    resolveUrl: (index: number) => Promise<string>;
-    preResolved: number;
-  } | null> {
-    const provider = await this.getLxProvider();
-    if (!provider) return null;
-    const resolved = new Map<number, { url: string; at: number }>();
-    const freshUrl = (index: number): string => {
-      const entry = resolved.get(index);
-      return entry && Date.now() - entry.at < DIRECT_URL_TTL_MS ? entry.url : '';
-    };
-    const inflight = new Map<number, Promise<string>>();
-    const resolveOne = async (index: number, lookahead: boolean): Promise<string> => {
-      if (index < 0 || index >= items.length) return '';
-      const cached = freshUrl(index);
-      if (cached) return cached;
-      let pending = inflight.get(index);
-      if (!pending) {
-        pending = (async () => {
-          const item = items[index];
-          // 缓存直链可能已过期，但 raw songInfo 可复用，只需重新解析直链。
-          const playable = await provider.resolveTrackUrl(item.track);
-          item.playable = playable;
-          const pushUrl = await this.resolveDirectPushUrl(playable.url, item.track.duration);
-          resolved.set(index, { url: pushUrl, at: Date.now() });
-          return pushUrl;
-        })().finally(() => inflight.delete(index));
-        inflight.set(index, pending);
-      }
-      const url = await pending;
-      // 只预取下一首：签名直链 TTL 只有 5 分钟，预两首在长时间暂停后更容易拿到过期链接；
-      // 深度 1 已足以把解析藏在上一首的播放时间里（播 N 时解析 N+1）。
-      if (lookahead) {
-        void resolveOne(index + 1, false).catch(() => undefined);
-      }
-      return url;
-    };
-
-    if (!importMode) {
-      // 首批：provider 已解析直链，这里只补转码代理判定（不发网络请求）。
-      await Promise.all(
-        items.slice(0, preResolve).map(async (item, index) => {
-          if (!item.playable) return;
-          try {
-            const pushUrl = await this.resolveDirectPushUrl(item.playable.url, item.track.duration);
-            if (pushUrl) resolved.set(index, { url: pushUrl, at: Date.now() });
-          } catch { /* 单首失败不影响队列 */ }
-        }),
-      );
-      if (resolved.size === 0) return null;
-    }
-
-    return {
-      peekUrl: freshUrl,
-      resolveUrl: (index: number) => (importMode ? Promise.resolve('') : resolveOne(index, true)),
-      preResolved: resolved.size,
-    };
-  }
-
-  /**
-   * 三种 lxserver 队列（歌手/榜单/专辑）的公共收尾：懒解析 + 曲目映射 + 组装返回。
-   * 差异只在「实际命中的标签名 / 曲目缺歌手时的回退 / 日志字段」，由 shape 传入。
-   */
-  private async buildLxQueue(
-    queue: LXArtistQueue | LXChartQueue | LXAlbumQueue,
-    shape: {
-      importMode: boolean;
-      preResolve: number;
-      /** 队列标签（歌手名/榜名/专辑名），播放链路据此生成队列名 */
-      label: string;
-      /** 曲目缺歌手名时的回退 */
-      artistFallback: string;
-      /** 日志用的队列种类 */
-      kind: 'artist' | 'chart' | 'album';
-      /** 日志补充字段（榜单的 source、专辑的 artist/source） */
-      extraLog?: string;
-      /** 专辑曲目缺 album 时的回退（仅专辑队列传） */
-      albumFallback?: string;
-    },
-  ): Promise<OnlineArtistQueue | null> {
-    const { importMode, preResolve } = shape;
-    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
-    if (!resolver) {
-      songloft.log.warn(`[OnlineSearcher] lxserver ${shape.kind} queue: no playable url after pre-resolve`);
-      return null;
-    }
-
-    const items: OnlineSearchResult[] = queue.items.map((item) => ({
-      title: item.track.name,
-      artist: item.track.singer || shape.artistFallback,
-      album: item.track.album || shape.albumFallback || undefined,
-      duration: item.track.duration || undefined,
-      cover_url: item.track.cover || undefined,
-      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
-      // 一律带完整引用：'push' 模式用不上，但 'import' 模式靠它代替直链入库。
-      // plugin_entry_path 必须和 source_data 同时给：宿主只认「url 或 (entryPath + source_data)」，
-      // 少一个就整批 400（「第 1 条:必须提供 url 或 (plugin_entry_path + source_data)」），
-      // 队列会因此整体退回单曲搜索。
-      plugin_entry_path: PLUGIN_ENTRY_PATH,
-      source_data: buildSongRef(item.track, item.playable?.type),
-      hit_source: 'lxserver',
-    }));
-
-    songloft.log.info(
-      `[OnlineSearcher] lxserver ${shape.kind} queue "${shape.label}" ${shape.extraLog ?? ''}` +
-      `total=${queue.total} take=${items.length} mode=${importMode ? 'import' : 'push'} ` +
-      `preResolved=${resolver.preResolved}`,
-    );
-
-    return {
-      artistName: shape.label,
-      total: queue.total,
-      mode: importMode ? 'import' : 'push',
-      items,
-      peekUrl: resolver.peekUrl,
-      resolveUrl: resolver.resolveUrl,
-    };
-  }
-
-  /**
-   * 榜单在线歌曲：榜单名（如「热歌榜」）→ 整队播放。
-   * 与歌手队列共用同一套懒解析 + lookahead + TTL + push/import 两态，仅曲目来源不同。
-   */
-  async searchChartQueue(
-    chartName: string,
-    opts?: { limit?: number; preResolve?: number; importMode?: boolean; source?: string },
-  ): Promise<OnlineArtistQueue | null> {
-    const name = (chartName || '').replace(/\s+/g, ' ').trim();
-    if (!name) return null;
-
-    const provider = await this.getLxProvider();
-    if (!provider || !provider.isConfigured()) return null;
-
-    const importMode = opts?.importMode === true;
-    const limit = Math.max(1, Math.min(20, opts?.limit ?? 10));
-    const preResolve = importMode ? 0 : Math.max(1, Math.min(limit, opts?.preResolve ?? 2));
-    let queue: LXChartQueue | null;
-    try {
-      queue = await provider.chartQueue(name, limit, preResolve, opts?.source);
-    } catch (e) {
-      songloft.log.warn('[OnlineSearcher] lxserver chart queue error: ' + String(e));
-      return null;
-    }
-    if (!queue || queue.items.length === 0) return null;
-
-    return this.buildLxQueue(queue, {
-      importMode,
-      preResolve,
-      label: queue.chartName,
-      artistFallback: queue.chartName,
-      kind: 'chart',
-      extraLog: `source=${queue.source} `,
-    });
-  }
-
-  /**
-   * 专辑在线歌曲：专辑名（+ 可选歌手名消歧）→ 整张专辑的曲目队列。
-   * 只用内置 lxserver（type=album / albumSongs，仅 tx/wy 支持），与歌手/榜单队列共用
-   * 同一套懒解析 + lookahead + TTL + push/import 两态。
-   * 专辑曲目数比歌手热门榜多，limit 放宽到 50。
-   */
-  async searchAlbumQueue(
-    albumName: string,
-    opts?: { artist?: string; limit?: number; preResolve?: number; importMode?: boolean },
-  ): Promise<OnlineArtistQueue | null> {
-    const name = (albumName || '').replace(/\s+/g, ' ').trim();
-    if (!name) return null;
-
-    const provider = await this.getLxProvider();
-    if (!provider || !provider.isConfigured()) return null;
-
-    const importMode = opts?.importMode === true;
-    const limit = Math.max(1, Math.min(50, opts?.limit ?? 30));
-    const preResolve = importMode ? 0 : Math.max(1, Math.min(limit, opts?.preResolve ?? 2));
-    let queue: LXAlbumQueue | null;
-    try {
-      queue = await provider.albumQueue(name, opts?.artist, limit, preResolve);
-    } catch (e) {
-      songloft.log.warn('[OnlineSearcher] lxserver album queue error: ' + String(e));
-      return null;
-    }
-    if (!queue || queue.items.length === 0) return null;
-
-    return this.buildLxQueue(queue, {
-      importMode,
-      preResolve,
-      // artistName 复用为「队列标签」，播放链路据此生成队列名（专辑名）
-      label: queue.albumName,
-      artistFallback: queue.artistName,
-      albumFallback: queue.albumName,
-      kind: 'album',
-      extraLog: `artist="${queue.artistName}" source=${queue.source} `,
-    });
   }
 
   /**
@@ -812,7 +434,7 @@ export class OnlineSearcher {
     if (config.external_search_no_import) {
       if (isDirectLink) {
         // 音箱只可靠播放 mp3；webm/opus 等不可解码格式走 songloft 转码代理（songloft-org/songloft#394）
-        const pushUrl = await this.resolveDirectPushUrl(directUrl, song.duration);
+        const pushUrl = await resolveDirectPushUrl(directUrl, song.duration);
         const transcoded = pushUrl !== directUrl;
         const songName = song.artist ? `${song.title}-${song.artist}` : song.title;
         songloft.log.info('[OnlineSearcher] [Diag] No-import direct push: songName="' + songName + '" url="' + pushUrl + '"' + (transcoded ? ' (transcoded)' : ''));

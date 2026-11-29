@@ -8,7 +8,7 @@ const load = loader({
   '../indexing/manager': {}, '../group/coordinator': {}, '../utils/http': {},
   '../types': {},
 });
-const { OnlineSearcher } = load('../src/voicecmd/online_searcher.ts');
+const { LxQueueSearcher } = load('../src/voicecmd/lx_queue_searcher.ts');
 const { getDefaultVoiceCommands } = load('../src/voicecmd/defaults.ts');
 
 function lxConfig(overrides = {}) {
@@ -28,7 +28,7 @@ function fixture(t, { lx = lxConfig(), handler }) {
     requests.push({ url, init });
     return handler(url, init);
   });
-  const searcher = new OnlineSearcher({
+  const searcher = new LxQueueSearcher({
     getConfig: async () => ({
       external_search_enabled: false,
       external_search_timeout: 2,

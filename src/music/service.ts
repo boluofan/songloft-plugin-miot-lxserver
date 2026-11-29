@@ -17,6 +17,7 @@ import { GroupCoordinator } from '../group/coordinator';
 import { URLBuilder } from '../player/url_builder';
 import { AIAnalyzer } from '../voicecmd/ai_analyzer';
 import { OnlineSearcher } from '../voicecmd/online_searcher';
+import { LxQueueSearcher } from '../voicecmd/lx_queue_searcher';
 import { updateDeviceStatusCache } from '../handlers/playlist';
 import { callHostAPI, getHostAPIBaseUrl } from '../utils/http';
 import { findFavoritesPlaylist } from '../utils/favorites';
@@ -25,7 +26,8 @@ import { parseTimeDuration, parseSongsCount, parseSongIndex, detectSleepTimerMod
 import type { PlaylistManager } from '../player/manager';
 import type { SongLocation, ArtistSongLocation } from '../indexing/manager';
 import type { MemoryRecord } from '../memory';
-import type { OnlineSearchResult, OnlineArtistQueue } from '../voicecmd/online_searcher';
+import type { OnlineSearchResult } from '../voicecmd/online_searcher';
+import type { OnlineArtistQueue } from '../voicecmd/lx_queue_searcher';
 import type { ConversationMessage, VoiceCommand, PlayMode, AIConfig, AIAnalysisResult, SearchPriority } from '../types';
 import { getDefaultVoiceCommands, normalizeChartSpeechName, parseSpeechSource } from '../voicecmd/defaults';
 import { conversationQuery, traceConversation } from '../conversation/query';
@@ -241,6 +243,8 @@ export class MusicCommandService {
   private indexingManager: IndexingManager;
   private aiAnalyzer: AIAnalyzer;
   private onlineSearcher: OnlineSearcher;
+  /** lxserver 队列搜索（歌手/榜单/专辑整队），与单曲搜索物理分离 */
+  private queueSearcher: LxQueueSearcher;
   private memoryService: MemoryService;
   private groupCoordinator?: GroupCoordinator;
   private memoryInitialized: boolean = false;
@@ -267,6 +271,7 @@ export class MusicCommandService {
     this.aiAnalyzer = aiAnalyzer || new AIAnalyzer();
     this.groupCoordinator = groupCoordinator;
     this.onlineSearcher = new OnlineSearcher(configManager, groupCoordinator);
+    this.queueSearcher = new LxQueueSearcher(configManager);
     this.memoryService = memoryService || new MemoryService();
   }
 
@@ -1590,7 +1595,7 @@ export class MusicCommandService {
       .catch((e) => { songloft.log.warn('[MusicCommandService] artist queue TTS failed: ' + String(e)); });
 
     const [queue] = await Promise.all([
-      this.onlineSearcher.searchArtistQueue(
+      this.queueSearcher.searchArtistQueue(
         artistName,
         noImport ? { limit: 10, preResolve: 2 } : { limit: 10, importMode: true },
       ),
@@ -1744,7 +1749,7 @@ export class MusicCommandService {
       .catch((e) => { songloft.log.warn('[MusicCommandService] chart queue TTS failed: ' + String(e)); });
 
     const [queue] = await Promise.all([
-      this.onlineSearcher.searchChartQueue(
+      this.queueSearcher.searchChartQueue(
         cleanName,
         noImport
           ? { limit: 20, preResolve: 2, source: sourceHint }
@@ -1809,7 +1814,7 @@ export class MusicCommandService {
       .catch((e) => { songloft.log.warn('[MusicCommandService] album queue TTS failed: ' + String(e)); });
 
     const [queue] = await Promise.all([
-      this.onlineSearcher.searchAlbumQueue(
+      this.queueSearcher.searchAlbumQueue(
         cleanAlbum,
         noImport
           ? { artist: cleanArtist, limit: 30, preResolve: 2 }
@@ -2201,7 +2206,7 @@ export class MusicCommandService {
     if (!onlineReady || !artist || typeof pm.setArtistContinuationHook !== 'function') return;
 
     pm.setArtistContinuationHook(async (name, alive) => {
-      const queue = await this.onlineSearcher.searchArtistQueue(name, { limit: 10, preResolve: 0 });
+      const queue = await this.queueSearcher.searchArtistQueue(name, { limit: 10, preResolve: 0 });
       if (!alive() || !queue || queue.items.length === 0) return [];
       const songs: any[] = queue.items.map((item) => ({
         id: 0,

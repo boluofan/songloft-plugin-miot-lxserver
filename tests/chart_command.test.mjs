@@ -29,6 +29,7 @@ const load = loader({
 });
 const { MusicCommandService } = load('../src/music/service.ts');
 const { OnlineSearcher } = load('../src/voicecmd/online_searcher.ts');
+const { LxQueueSearcher } = load('../src/voicecmd/lx_queue_searcher.ts');
 const { getDefaultVoiceCommands } = load('../src/voicecmd/defaults.ts');
 
 const jsonResp = (data, status = 200) => ({
@@ -94,6 +95,7 @@ function fixture(t) {
   };
   engine.indexingManager = {};
   engine.onlineSearcher = new OnlineSearcher(engine.configManager);
+  engine.queueSearcher = new LxQueueSearcher(engine.configManager);
   return { engine, requests, speech, plays, config };
 }
 

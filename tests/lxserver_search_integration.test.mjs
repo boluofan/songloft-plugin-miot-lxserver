@@ -8,7 +8,8 @@ const load = loader({
   '../indexing/manager': {}, '../group/coordinator': {}, '../utils/http': {},
   '../types': {},
 });
-const { OnlineSearcher, DIRECT_URL_TTL_MS } = load('../src/voicecmd/online_searcher.ts');
+const { OnlineSearcher } = load('../src/voicecmd/online_searcher.ts');
+const { LxQueueSearcher, DIRECT_URL_TTL_MS } = load('../src/voicecmd/lx_queue_searcher.ts');
 
 function lxConfig(overrides = {}) {
   return {
@@ -27,7 +28,7 @@ function fixture(t, { lx = lxConfig(), toponeSources = [], handler }) {
     requests.push({ url, init });
     return handler(url, init);
   });
-  const searcher = new OnlineSearcher({
+  const configManager = {
     getConfig: async () => ({
       external_search_enabled: toponeSources.length > 0,
       external_search_timeout: 2,
@@ -36,8 +37,10 @@ function fixture(t, { lx = lxConfig(), toponeSources = [], handler }) {
       })),
       lxserver: lx,
     }),
-  });
-  return { searcher, requests };
+  };
+  const searcher = new OnlineSearcher(configManager);
+  const queueSearcher = new LxQueueSearcher(configManager);
+  return { searcher, queueSearcher, requests };
 }
 
 const jsonResp = (data, status = 200) => ({
@@ -262,7 +265,7 @@ function artistFixture(t, { lx = lxConfig({ sources: ['wy', 'tx'] }), artists = 
 }
 
 test('searchArtistQueue：命中歌手返回队列，只预解析前 2 首直链', async t => {
-  const { searcher, requests } = artistFixture(t, { count: 6 });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { count: 6 });
   const queue = await searcher.searchArtistQueue('邓紫棋');
   assert.ok(queue, '应返回队列');
   assert.equal(queue.artistName, 'G.E.M.邓紫棋');
@@ -280,7 +283,7 @@ test('searchArtistQueue：命中歌手返回队列，只预解析前 2 首直链
 });
 
 test('searchArtistQueue：解析到第 N 首时才解析该首，顺带只预解析下一首（深度 1）', async t => {
-  const { searcher, requests } = artistFixture(t, { count: 6 });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { count: 6 });
   const queue = await searcher.searchArtistQueue('邓紫棋');
   assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 2);
 
@@ -299,7 +302,7 @@ test('searchArtistQueue：解析到第 N 首时才解析该首，顺带只预解
 });
 
 test('searchArtistQueue：歌手名精确匹配优先于包含匹配/高热度号', async t => {
-  const { searcher, requests } = artistFixture(t, {
+  const { queueSearcher: searcher, requests } = artistFixture(t, {
     artists: [
       lxArtist({ id: 'fan', name: 'G.E.M.邓紫棋粉丝团', albumSize: 999 }),
       lxArtist({ id: '7763', name: 'G.E.M.邓紫棋', albumSize: 10 }),
@@ -313,7 +316,7 @@ test('searchArtistQueue：歌手名精确匹配优先于包含匹配/高热度�
 });
 
 test('searchArtistQueue：源侧查询用原文，带标点的别名也能搜到', async t => {
-  const { searcher, requests } = artistFixture(t, { artists: [lxArtist()], count: 2 });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { artists: [lxArtist()], count: 2 });
   const queue = await searcher.searchArtistQueue('G.E.M.邓紫棋');
   assert.ok(queue, '带标点的别名应能命中');
   const searchCall = requests.find(r => r.url.includes('/api/music/search'));
@@ -326,13 +329,13 @@ test('searchArtistQueue：源侧查询用原文，带标点的别名也能搜到
 });
 
 test('searchArtistQueue：源不支持歌手能力时返回 null 且不请求 artistSongs', async t => {
-  const { searcher, requests } = artistFixture(t, { lx: lxConfig({ sources: ['kw'] }) });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { lx: lxConfig({ sources: ['kw'] }) });
   assert.equal(await searcher.searchArtistQueue('邓紫棋'), null);
   assert.ok(requests.every(r => !r.url.includes('/api/music/artistSongs')), 'kw 不支持歌手搜索，直接跳过');
 });
 
 test('searchArtistQueue：首批直链全部解析失败时返回 null（交给单曲兜底）', async t => {
-  const { searcher } = artistFixture(t, {
+  const { queueSearcher: searcher } = artistFixture(t, {
     count: 4,
     urlHandler: () => jsonResp({ error: '音源解析失败' }, 500),
   });
@@ -340,7 +343,7 @@ test('searchArtistQueue：首批直链全部解析失败时返回 null（交给�
 });
 
 test('searchArtistQueue：lxserver 未启用时返回 null', async t => {
-  const { searcher } = artistFixture(t, { lx: lxConfig({ enabled: false, sources: ['wy'] }) });
+  const { queueSearcher: searcher } = artistFixture(t, { lx: lxConfig({ enabled: false, sources: ['wy'] }) });
   assert.equal(await searcher.searchArtistQueue('邓紫棋'), null);
 });
 
@@ -364,7 +367,7 @@ const urlCallCount = (requests) => requests.filter(r => r.url.includes('/api/mus
 
 test('searchArtistQueue：TTL 未到期时命中缓存，重复取同一首不再发解析请求', async t => {
   const clock = withClock(t);
-  const { searcher, requests } = artistFixture(t, { count: 4 });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { count: 4 });
   const queue = await searcher.searchArtistQueue('邓紫棋');
   assert.equal(urlCallCount(requests), 2, '预解析前 2 首');
 
@@ -382,7 +385,7 @@ test('searchArtistQueue：TTL 到期后 peekUrl 返回空，resolveUrl 重新解
   const clock = withClock(t);
   // 每次解析给不同 URL，才能确认拿到的是「新」链接而不是旧缓存
   let seq = 0;
-  const { searcher, requests } = artistFixture(t, {
+  const { queueSearcher: searcher, requests } = artistFixture(t, {
     count: 4,
     urlHandler: (url, init) => {
       seq += 1;
@@ -408,7 +411,7 @@ test('searchArtistQueue：TTL 到期后 peekUrl 返回空，resolveUrl 重新解
 
 test('searchArtistQueue：TTL 到期不会误伤未解析的曲目（仍按需解析一次）', async t => {
   const clock = withClock(t);
-  const { searcher, requests } = artistFixture(t, { count: 6 });
+  const { queueSearcher: searcher, requests } = artistFixture(t, { count: 6 });
   const queue = await searcher.searchArtistQueue('邓紫棋');
   assert.equal(queue.peekUrl(4), '', '第 5 首本来就没解析');
 
@@ -458,7 +461,7 @@ function albumFixture(t, { lx = lxConfig({ sources: ['wy', 'tx'] }), albums = [l
 }
 
 test('searchAlbumQueue：命中专辑返回整张曲目，只预解析前 2 首', async t => {
-  const { searcher, requests } = albumFixture(t, { count: 5 });
+  const { queueSearcher: searcher, requests } = albumFixture(t, { count: 5 });
   const queue = await searcher.searchAlbumQueue('范特西');
   assert.ok(queue, '应返回专辑队列');
   assert.equal(queue.artistName, '范特西', '队列标签用专辑名');
@@ -477,7 +480,7 @@ test('searchAlbumQueue：命中专辑返回整张曲目，只预解析前 2 首'
 });
 
 test('searchAlbumQueue：专辑重名时用歌手名消歧，选对歌手的专辑', async t => {
-  const { searcher, requests } = albumFixture(t, {
+  const { queueSearcher: searcher, requests } = albumFixture(t, {
     albums: [
       lxAlbum({ id: 'other', name: '范特西', artistName: '某翻唱歌手' }),
       lxAlbum({ id: 'jay', name: '范特西', artistName: '周杰伦' }),
@@ -491,7 +494,7 @@ test('searchAlbumQueue：专辑重名时用歌手名消歧，选对歌手的专�
 });
 
 test('searchAlbumQueue：只给专辑名、同名多张时按源顺序取第一张', async t => {
-  const { searcher, requests } = albumFixture(t, {
+  const { queueSearcher: searcher, requests } = albumFixture(t, {
     albums: [
       lxAlbum({ id: 'first', name: '范特西', artistName: '甲', source: 'wy' }),
       lxAlbum({ id: 'second', name: '范特西', artistName: '乙', source: 'tx' }),
@@ -504,23 +507,23 @@ test('searchAlbumQueue：只给专辑名、同名多张时按源顺序取第一�
 });
 
 test('searchAlbumQueue：源不支持专辑能力时返回 null 且不发任何请求', async t => {
-  const { searcher, requests } = albumFixture(t, { lx: lxConfig({ sources: ['kw', 'kg', 'mg'] }) });
+  const { queueSearcher: searcher, requests } = albumFixture(t, { lx: lxConfig({ sources: ['kw', 'kg', 'mg'] }) });
   assert.equal(await searcher.searchAlbumQueue('范特西'), null);
   assert.equal(requests.length, 0, 'kw/kg/mg 不支持 type=album，直接跳过');
 });
 
 test('searchAlbumQueue：专辑搜不到返回 null', async t => {
-  const { searcher } = albumFixture(t, { albums: [] });
+  const { queueSearcher: searcher } = albumFixture(t, { albums: [] });
   assert.equal(await searcher.searchAlbumQueue('不存在的专辑'), null);
 });
 
 test('searchAlbumQueue：专辑曲目为空返回 null', async t => {
-  const { searcher } = albumFixture(t, { songs: [] });
+  const { queueSearcher: searcher } = albumFixture(t, { songs: [] });
   assert.equal(await searcher.searchAlbumQueue('范特西'), null);
 });
 
 test('searchAlbumQueue：importMode 不解析任何直链', async t => {
-  const { searcher, requests } = albumFixture(t, { count: 5 });
+  const { queueSearcher: searcher, requests } = albumFixture(t, { count: 5 });
   const queue = await searcher.searchAlbumQueue('范特西', { importMode: true });
   assert.ok(queue);
   assert.equal(queue.mode, 'import');
@@ -531,7 +534,7 @@ test('searchAlbumQueue：importMode 不解析任何直链', async t => {
 });
 
 test('searchAlbumQueue：首批直链全失败时返回 null', async t => {
-  const { searcher } = albumFixture(t, {
+  const { queueSearcher: searcher } = albumFixture(t, {
     count: 4,
     urlHandler: () => jsonResp({ error: '音源解析失败' }, 500),
   });

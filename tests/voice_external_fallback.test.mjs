@@ -27,6 +27,7 @@ const load = loader({
 });
 const { MusicCommandService } = load('../src/music/service.ts');
 const { OnlineSearcher } = load('../src/voicecmd/online_searcher.ts');
+const { LxQueueSearcher } = load('../src/voicecmd/lx_queue_searcher.ts');
 const song = { title: '忘情水', artist: '刘德华', url: 'https://source/song.mp3', duration: 240 };
 
 function fixture(t, options = {}) {
@@ -116,6 +117,7 @@ function fixture(t, options = {}) {
     addImportedSong: (...args) => events.push(['index', ...args]),
   };
   engine.onlineSearcher = new OnlineSearcher(engine.configManager);
+  engine.queueSearcher = new LxQueueSearcher(engine.configManager);
   return { engine, requests, pushes, speech, localPlays, queuePlays, events };
 }
 
