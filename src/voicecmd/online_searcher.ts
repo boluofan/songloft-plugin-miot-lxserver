@@ -243,13 +243,21 @@ export class OnlineSearcher {
    * 且签名与否才是决定音箱能否直连的本质。
    */
   private hasSignedQuery(rawUrl: string): boolean {
-    try {
-      const u = new URL(rawUrl);
-      for (const key of u.searchParams.keys()) {
-        if (SIGNED_URL_PARAMS.has(key.toLowerCase())) return true;
-      }
-    } catch {
-      // 解析不了的 URL 交给后续按格式判断，不在这里误判
+    // 不用 searchParams.keys()：宿主 QuickJS 的 URLSearchParams polyfill 只实现了
+    // get/set/has/getAll/toString，没有 keys/entries/Symbol.iterator。迭代器在运行时抛
+    // TypeError，被 catch 吞掉后签名检测恒为 false，签名链会被当裸链直推导致音箱拉不到流。
+    // 直接切 query string 取参数名，Node 与 QuickJS 行为一致。
+    const q = rawUrl.indexOf('?');
+    if (q < 0) return false;
+    const hash = rawUrl.indexOf('#', q);
+    const query = hash < 0 ? rawUrl.slice(q + 1) : rawUrl.slice(q + 1, hash);
+    for (const part of query.split('&')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      const rawKey = eq < 0 ? part : part.slice(0, eq);
+      let key = rawKey;
+      try { key = decodeURIComponent(rawKey); } catch { /* 保留原样 */ }
+      if (SIGNED_URL_PARAMS.has(key.toLowerCase())) return true;
     }
     return false;
   }

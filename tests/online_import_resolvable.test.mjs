@@ -273,3 +273,24 @@ test('入库返回空（唯一键冲突）时，查重复用 keyword 过滤而�
   assert.equal(mina.pushed.length, 1, '复用已存在的 remote 歌，不重复入库');
   assert.match(mina.pushed[0], /\/api\/v1\/songs\/42\/play/, '推的是已存在歌曲的播放端点');
 });
+
+test('签名检测不依赖 URLSearchParams.keys()（宿主 QuickJS polyfill 无此迭代器）', async t => {
+  // 宿主 polyfill 只有 get/set/has/getAll/toString，调用 keys() 会抛 TypeError 被吞掉，
+  // 老实现因此把签名链判成裸链直推。这里临时删掉 keys 模拟该环境，验证修复后用纯字符串解析。
+  const savedKeys = URLSearchParams.prototype.keys;
+  delete URLSearchParams.prototype.keys;
+  try {
+    const signed = 'https://aqqmusic.tc.qq.com/r/music.mp3?vkey=ABC123&guid=114514';
+    const { searcher } = fixture(t, { noImport: true, directUrl: signed });
+    const song = await searcher.search('晴天', { title: '晴天', artist: '周杰伦' });
+    assert.ok(song);
+
+    const mina = fakeMina();
+    const ok = await searcher.playSearchResult(song, 'acc', 'dev', mina);
+    assert.equal(ok, true);
+    assert.equal(mina.pushed.length, 1);
+    assert.match(mina.pushed[0], /\/api\/v1\/proxy\?/, '没有 keys() 也应识别签名链并走服务端代理');
+  } finally {
+    URLSearchParams.prototype.keys = savedKeys;
+  }
+});
