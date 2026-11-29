@@ -91,11 +91,6 @@ export function buildSongRef(track: LXTrack, quality?: string): LXSongRef {
   return ref;
 }
 
-/** 序列化为 source_data 字符串（宿主要求合法 JSON） */
-export function encodeSongRef(ref: LXSongRef): string {
-  return JSON.stringify(ref);
-}
-
 /**
  * 反解 source_data。兼容三种形态：本插件写的 JSON 字符串、宿主原样透传的对象、
  * 以及旧的 {platform, quality} 最小对象（无 v/id 时视为不可解析，返回 null）。
@@ -242,11 +237,6 @@ export function decodeAnyRef(input: unknown): DecodedRef | null {
 export function toponeDedupKey(sourceId: string, result: { title: string; artist?: string }): string {
   const norm = (v: string): string => String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
   return `topone:${sourceId}:${norm(result.title)}|${norm(result.artist || '')}`.slice(0, 200);
-}
-
-/** 该搜索结果能否以「解析型」入库（有可用的引用即可） */
-export function isResolvableSong(song: { source_data?: string | Record<string, unknown> }): boolean {
-  return decodeAnyRef(sourceDataOf(song)) !== null;
 }
 
 /**

@@ -360,8 +360,6 @@ export interface AIAnalysisResult {
   };
   /** AI 置信度 */
   confidence: 'high' | 'medium' | 'low';
-  /** 原始文本中的有效信息片段 */
-  rawText: string;
 }
 
 // ===== 对话记录 =====

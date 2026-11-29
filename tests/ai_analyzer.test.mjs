@@ -42,25 +42,23 @@ const analyzer = new AIAnalyzer();
 
 // Case 1: Pure JSON (standard)
 {
-  const raw = '{"action":"resume","params":{},"confidence":"high","rawText":"继续播放"}';
+  const raw = '{"action":"resume","params":{},"confidence":"high"}';
   const res = analyzer.parseResponse(raw);
   assert.equal(res.action, 'resume');
   assert.equal(res.confidence, 'high');
-  assert.equal(res.rawText, '继续播放');
 }
 
 // Case 2: Wrapped in ```json ... ``` codeblock (Gemini / Claude / Antigravity proxy)
 {
-  const raw = '```json\n{"action":"unknown","params":{},"confidence":"high","rawText":"太吵了小点声"}\n```';
+  const raw = '```json\n{"action":"unknown","params":{},"confidence":"high"}\n```';
   const res = analyzer.parseResponse(raw);
   assert.equal(res.action, 'unknown');
   assert.equal(res.confidence, 'high');
-  assert.equal(res.rawText, '太吵了小点声');
 }
 
 // Case 3: Codeblock with leading / trailing explanatory text
 {
-  const raw = 'Here is the analysis result:\n```json\n{"action":"set_play_mode","params":{"mode":"random"},"confidence":"high","rawText":"随机播放"}\n```\nHope it helps!';
+  const raw = 'Here is the analysis result:\n```json\n{"action":"set_play_mode","params":{"mode":"random"},"confidence":"high"}\n```\nHope it helps!';
   const res = analyzer.parseResponse(raw);
   assert.equal(res.action, 'set_play_mode');
   assert.equal(res.params.mode, 'random');
@@ -69,7 +67,7 @@ const analyzer = new AIAnalyzer();
 
 // Case 4: Output containing reasoning / thinking tags
 {
-  const raw = '<think>用户说太吵了，应该降低音量或者属于未分类指令</think>\n```json\n{"action":"unknown","params":{},"confidence":"medium","rawText":"太吵了"}\n```';
+  const raw = '<think>用户说太吵了，应该降低音量或者属于未分类指令</think>\n```json\n{"action":"unknown","params":{},"confidence":"medium"}\n```';
   const res = analyzer.parseResponse(raw);
   assert.equal(res.action, 'unknown');
   assert.equal(res.confidence, 'medium');
@@ -84,7 +82,7 @@ const config = {
   model: 'gpt-5',
   timeout: 6,
 };
-const analysis = { action: 'resume', params: {}, confidence: 'high', rawText: '继续播放' };
+const analysis = { action: 'resume', params: {}, confidence: 'high' };
 
 function successResponse() {
   return Response.json({ choices: [{ message: { content: JSON.stringify(analysis) }, finish_reason: 'stop' }] });

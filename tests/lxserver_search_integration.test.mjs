@@ -279,7 +279,7 @@ test('searchArtistQueue：命中歌手返回队列，只预解析前 2 首直链
   assert.equal(queue.peekUrl(2), '', '第 3 首尚未解析');
 });
 
-test('searchArtistQueue：解析到第 N 首时才解析该首，并顺带预解析后 2 首', async t => {
+test('searchArtistQueue：解析到第 N 首时才解析该首，顺带只预解析下一首（深度 1）', async t => {
   const { searcher, requests } = artistFixture(t, { count: 6 });
   const queue = await searcher.searchArtistQueue('邓紫棋');
   assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 2);
@@ -288,14 +288,14 @@ test('searchArtistQueue：解析到第 N 首时才解析该首，并顺带预解
   assert.match(third, /歌3\.mp3$/);
   await flush();
   const afterThird = requests.filter(r => r.url.includes('/api/music/url')).length;
-  assert.equal(afterThird, 5, '第 3 首 + lookahead 第 4/5 首 = 5 次解析');
-  assert.match(queue.peekUrl(3), /歌4\.mp3$/, 'lookahead 已把第 4 首预热好');
-  assert.equal(queue.peekUrl(5), '', '不越界预解析第 6 首');
+  assert.equal(afterThird, 4, '第 3 首 + lookahead 第 4 首 = 4 次解析（深度 1，签名链不过早过期）');
+  assert.match(queue.peekUrl(3), /歌4\.mp3$/, 'lookahead 已把下一首（第 4 首）预热好');
+  assert.equal(queue.peekUrl(4), '', '深度 1，不预解析第 5 首');
 
   // 已解析的不重复请求
   await queue.resolveUrl(2);
   await flush();
-  assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 5);
+  assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 4);
 });
 
 test('searchArtistQueue：歌手名精确匹配优先于包含匹配/高热度号', async t => {

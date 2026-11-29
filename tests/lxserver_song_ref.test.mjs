@@ -6,7 +6,7 @@ import { loader } from './chat_loader.mjs';
 const load = loader();
 const {
   buildSongRef, buildToponeRef, decodeSongRef, decodeToponeRef, decodeAnyRef,
-  encodeSongRef, isOwnSongRef, isResolvableSong, toponeDedupKey, PLUGIN_ENTRY_PATH,
+  isOwnSongRef, toponeDedupKey, PLUGIN_ENTRY_PATH,
 } = load('../src/lxserver/ref.ts');
 const { LxServerProvider } = load('../src/lxserver/provider.ts');
 
@@ -87,7 +87,7 @@ test('source_data 超限时丢弃 raw，但仍保留可重搜的 platform/id', t
 test('decodeSongRef：字符串/对象两种形态都能反解，脏数据返回 null', t => {
   withSongloft(t);
   const ref = buildSongRef(track());
-  const encoded = encodeSongRef(ref);
+  const encoded = JSON.stringify(ref);
 
   const fromString = decodeSongRef(encoded);
   assert.equal(fromString.id, '228908');
@@ -104,7 +104,6 @@ test('decodeSongRef：字符串/对象两种形态都能反解，脏数据返回
 
 test('isOwnSongRef：外部源的 source_data 不被误判为本插件引用', t => {
   withSongloft(t);
-  assert.equal(isResolvableSong({ source_data: buildSongRef(track()) }), true);
   assert.equal(isOwnSongRef({ source_data: buildSongRef(track()) }), true);
   // 结构像但没有 owner：可能是别的源的 source_data，不得改写为解析型
   assert.equal(isOwnSongRef({ source_data: { platform: 'kw', id: '1' } }), false);
@@ -268,7 +267,7 @@ test('POST /music/url：正常解析返回 {url}', async t => {
       return jsonResp([]);
     },
   });
-  const result = await h.call({ source_data: encodeSongRef(buildSongRef(track())) });
+  const result = await h.call({ source_data: JSON.stringify(buildSongRef(track())) });
   assert.equal(result.status, 200);
   assert.equal(result.body.url, 'https://audio.test/ok.mp3');
 });
@@ -286,7 +285,7 @@ test('POST /music/url：解析失败返回 502（不伪造 url）', async t => {
   const h = handlerFixture(t, {
     fetchHost: async (url) => (url.includes('/api/music/url') ? jsonResp({ error: '无可用音源' }, 500) : jsonResp([])),
   });
-  const result = await h.call({ source_data: encodeSongRef(buildSongRef(track())) });
+  const result = await h.call({ source_data: JSON.stringify(buildSongRef(track())) });
   assert.equal(result.status, 502);
   assert.ok(result.body.error);
   assert.equal(result.body.url, undefined);
@@ -294,7 +293,7 @@ test('POST /music/url：解析失败返回 502（不伪造 url）', async t => {
 
 test('POST /music/url：lxserver 未启用时返回 502 并说明原因', async t => {
   const h = handlerFixture(t, { lx: lxConfig({ enabled: false }), fetchHost: async () => jsonResp([]) });
-  const result = await h.call({ source_data: encodeSongRef(buildSongRef(track())) });
+  const result = await h.call({ source_data: JSON.stringify(buildSongRef(track())) });
   assert.equal(result.status, 502);
   assert.match(result.body.error, /未启用|未配置/);
 });
@@ -365,7 +364,7 @@ test('POST /music/url：topone 引用重跑原源搜索拿新鲜直链', async t
   assert.equal(body.keyword, '晴天');
 });
 
-test('POST /music/url：原源已不在配置里时用其它启用源兜底', async t => {
+test('POST /music/url：原源已不在配置里时 502，不静默换成别的源（会播错歌）', async t => {
   const sources = [{ id: 'src_b', name: 'B', url: 'https://b.test/search', enabled: true, token: 't' }];
   const h = handlerFixture(t, {
     sources,
@@ -373,8 +372,8 @@ test('POST /music/url：原源已不在配置里时用其它启用源兜底', as
   });
   const ref = buildToponeRef({ title: '晴天' }, { sourceId: 'src_gone', keyword: '晴天' });
   const result = await h.call({ source_data: ref });
-  assert.equal(result.status, 200);
-  assert.equal(result.body.url, 'https://cdn.test/b.mp3');
+  assert.equal(result.status, 502);
+  assert.equal(h.requests.filter(r => r.url.includes('b.test/search')).length, 0, '不回别的源搜');
 });
 
 test('POST /music/url：外部源全部未命中时 502', async t => {

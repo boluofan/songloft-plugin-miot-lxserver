@@ -1370,9 +1370,14 @@ export class IndexingManager {
     // song_artists 里，宿主名录/精确过滤查不到它们。各自内部的 isCurrent 短路仍在，
     // 取消时两条都返回空，合并后自然为空；名录失败/未命中同样返回空，行为不变。
     const locs = this.findSongsByArtist(query, { includeLibrary: true });
+    // 索引已覆盖的 song id（同步可得，无需等 loadArtistSongs 水合完）。名录链路用它做收敛：
+    // 若高分署名取回的歌全部已在索引里（零新增），后续低分近似署名大概率是同一批歌的别写，
+    // 停止再打 ?artist=（每个都是 limit=100000 的全量请求）。
+    const knownIds = new Set<number>();
+    for (const loc of locs) if (typeof loc.songId === 'number') knownIds.add(loc.songId);
     const [fromIndex, fromHost] = await Promise.all([
       this.loadArtistSongs(locs, isCurrent),
-      this.resolveArtistSongsFromNames(query, isCurrent),
+      this.resolveArtistSongsFromNames(query, isCurrent, knownIds),
     ]);
     if (!isCurrent()) return [];
 
@@ -1387,8 +1392,15 @@ export class IndexingManager {
     return merged;
   }
 
-  /** resolveArtistSongs 的宿主增量链路；返回空数组表示这条链路没给出结果，由调用方与索引结果合并。 */
-  private async resolveArtistSongsFromNames(artistName: string, isCurrent: () => boolean): Promise<any[]> {
+  /**
+   * resolveArtistSongs 的宿主增量链路；返回空数组表示这条链路没给出结果，由调用方与索引结果合并。
+   * @param knownIds 索引已覆盖的 song id。高分署名取回零新增时收敛，不再对低分近似署名打全量请求。
+   */
+  private async resolveArtistSongsFromNames(
+    artistName: string,
+    isCurrent: () => boolean,
+    knownIds: ReadonlySet<number> = new Set(),
+  ): Promise<any[]> {
     const catalog = await this.getArtistNames();
     if (!catalog || catalog.names.length === 0 || !isCurrent()) return [];
 
@@ -1415,7 +1427,11 @@ export class IndexingManager {
 
     const deadline = Date.now() + ARTIST_RESOLVE_BUDGET_MS;
     const songs: any[] = [];
-    const seen = new Set<number>();
+    // 已见 id 从索引集合起步：索引里的歌不重复加进名录增量，也用于判断是否收敛。
+    const seen = new Set<number>(knownIds);
+    // 连续零新增署名达到 2 个即收敛：候选按分数降序，前两个高分署名都没带来索引外的新歌，
+    // 后面的近似写法（繁简/别名/带空格）大概率还是同一批，别再各打一次 limit=100000。
+    let zeroGainStreak = 0;
     for (const { name } of candidates) {
       if (!isCurrent()) return [];
       const remaining = deadline - Date.now();
@@ -1423,14 +1439,21 @@ export class IndexingManager {
         songloft.log.warn(`[IndexingManager] resolveArtistSongs: "${artistName}" exceeded budget, keeping ${songs.length} songs`);
         break;
       }
+      if (zeroGainStreak >= 2) {
+        songloft.log.info(`[IndexingManager] resolveArtistSongs: "${artistName}" converged after ${zeroGainStreak} no-gain credits`);
+        break;
+      }
       const rows = await this.fetchSongsByArtistName(name, Math.min(ARTIST_SONGS_TIMEOUT_MS, remaining));
+      let gained = 0;
       for (const song of rows) {
         if (!song || typeof song.id !== 'number' || seen.has(song.id)) continue;
         // 电台与没有播放地址的条目播不了，与 loadArtistSongs 的过滤口径保持一致
         if (song.type === 'radio' || !song.url) continue;
         seen.add(song.id);
         songs.push(song);
+        gained++;
       }
+      zeroGainStreak = gained > 0 ? 0 : zeroGainStreak + 1;
     }
     if (songs.length > 0) {
       songloft.log.info(`[IndexingManager] resolveArtistSongs("${artistName}") → ${songs.length} songs via ${candidates.length} credit(s)`);

@@ -10,7 +10,7 @@ import { aiRequestHeaders } from '../utils/ai_headers';
 import { canDisableDashScopeThinking } from '../utils/ai_thinking';
 
 /** AI System Prompt */
-const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSON：{"action":"...","params":{...},"confidence":"high|medium|low","rawText":"有效文本"}
+const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSON：{"action":"...","params":{...},"confidence":"high|medium|low"}
 
 行为和参数（只允许使用以下参数，不要自定义新字段）：
 - play_song: name(歌曲名), artist(歌手名)
@@ -33,38 +33,39 @@ const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSO
 3. 翻唱以演唱者（翻唱者）为artist，原唱忽略。如"陈奕迅翻唱周杰伦的淘汰"→name="淘汰",artist="陈奕迅"
 4. "来一首"等同于"播放"，划入play_song
 5. 明确high模糊low其余medium
-6. rawText去语气词、口癖词
+6. 别名归一：若歌手/歌曲/专辑是广为人知的简称、昵称、谐音或外文名（如"周董"→"周杰伦"、"Jay"→"周杰伦"、"邓紫棋"→"邓紫棋"），填进 artist/name 时统一用最通用的正式中文名，避免曲库搜不到；拿不准或本就是正式名的保持原词，不要为了归一而改写
 7. "播放XX的歌/歌曲/音乐"或"来几首XX"中，name为泛称（歌/歌曲/音乐/曲/曲子）或无name时→action=play_artist,artist=XX。name为具体歌名时仍为play_song
 8. 含"榜"字的音乐请求（热歌榜/飙升榜/排行榜/榜单等）→action=play_chart，chart填榜单名；这与play_playlist(用户自己的歌单)不同。用户点名了平台时把 source 填成对应别名，并只把榜名填进 chart
 9. 明确要听"专辑/整张专辑/这张专辑"或"XX的《YY》专辑"这类以专辑为单位的请求→action=play_album，name填专辑名；句中带歌手名时同时填 artist
 10. 音量调节（大声/小声/音量调到X/静音等）由音响设备自身处理，不属于插件动作，返回action=unknown
 
 示例：
-周杰伦的晴天→{"action":"play_song","params":{"name":"晴天","artist":"周杰伦"},"confidence":"high","rawText":"周杰伦 晴天"}
-邓紫棋翻唱周杰伦的龙卷风→{"action":"play_song","params":{"name":"龙卷风","artist":"邓紫棋"},"confidence":"high","rawText":"龙卷风 邓紫棋"}
-播放周杰伦的歌→{"action":"play_artist","params":{"artist":"周杰伦"},"confidence":"high","rawText":"周杰伦"}
-播放周杰伦的范特西专辑→{"action":"play_album","params":{"name":"范特西","artist":"周杰伦"},"confidence":"high","rawText":"范特西 周杰伦"}
-播放专辑范特西→{"action":"play_album","params":{"name":"范特西"},"confidence":"high","rawText":"范特西"}
-来一张邓紫棋的启示录→{"action":"play_album","params":{"name":"启示录","artist":"邓紫棋"},"confidence":"medium","rawText":"启示录 邓紫棋"}
-我想听林俊杰的歌曲→{"action":"play_artist","params":{"artist":"林俊杰"},"confidence":"high","rawText":"林俊杰"}
-来几首邓紫棋→{"action":"play_artist","params":{"artist":"邓紫棋"},"confidence":"high","rawText":"邓紫棋"}
-播放热歌榜→{"action":"play_chart","params":{"chart":"热歌榜"},"confidence":"high","rawText":"热歌榜"}
-放个飙升榜→{"action":"play_chart","params":{"chart":"飙升榜"},"confidence":"high","rawText":"飙升榜"}
-点名平台的热歌榜→{"action":"play_chart","params":{"chart":"热歌榜","source":"kw"},"confidence":"high","rawText":"热歌榜"}
-随机播放→{"action":"set_play_mode","params":{"mode":"random"},"confidence":"high","rawText":"随机播放"}
-收藏这首歌→{"action":"favorite","params":{"action":"add"},"confidence":"high","rawText":"收藏这首歌"}
-取消收藏→{"action":"favorite","params":{"action":"remove"},"confidence":"high","rawText":"取消收藏"}
-半小时后停止播放→{"action":"sleep_timer","params":{"duration":30},"confidence":"high","rawText":"半小时后停止播放"}
-30分钟后关闭→{"action":"sleep_timer","params":{"duration":30},"confidence":"high","rawText":"30分钟后关闭"}
-一个半小时后停→{"action":"sleep_timer","params":{"duration":90},"confidence":"high","rawText":"一个半小时后停"}
-再听3首就停→{"action":"sleep_timer","params":{"songs_count":3},"confidence":"high","rawText":"再听3首就停"}
-5首歌后停止播放→{"action":"sleep_timer","params":{"songs_count":5},"confidence":"high","rawText":"5首歌后停止播放"}
-取消定时→{"action":"cancel_sleep_timer","params":{},"confidence":"high","rawText":"取消定时"}
-还有多久停→{"action":"query_sleep_timer","params":{},"confidence":"high","rawText":"还有多久停"}
-继续播放→{"action":"resume","params":{},"confidence":"high","rawText":"继续播放"}
-恢复播放→{"action":"resume","params":{},"confidence":"high","rawText":"恢复播放"}
-播放第300首→{"action":"play_index","params":{"index":300},"confidence":"high","rawText":"播放第300首"}
-跳到第五十首→{"action":"play_index","params":{"index":50},"confidence":"high","rawText":"跳到第50首"}`;
+周杰伦的晴天→{"action":"play_song","params":{"name":"晴天","artist":"周杰伦"},"confidence":"high"}
+邓紫棋翻唱周杰伦的龙卷风→{"action":"play_song","params":{"name":"龙卷风","artist":"邓紫棋"},"confidence":"high"}
+播放周杰伦的歌→{"action":"play_artist","params":{"artist":"周杰伦"},"confidence":"high"}
+播放周杰伦的范特西专辑→{"action":"play_album","params":{"name":"范特西","artist":"周杰伦"},"confidence":"high"}
+播放专辑范特西→{"action":"play_album","params":{"name":"范特西"},"confidence":"high"}
+来一张邓紫棋的启示录→{"action":"play_album","params":{"name":"启示录","artist":"邓紫棋"},"confidence":"medium"}
+周董的七里香→{"action":"play_song","params":{"name":"七里香","artist":"周杰伦"},"confidence":"high"}
+我想听林俊杰的歌曲→{"action":"play_artist","params":{"artist":"林俊杰"},"confidence":"high"}
+来几首邓紫棋→{"action":"play_artist","params":{"artist":"邓紫棋"},"confidence":"high"}
+播放热歌榜→{"action":"play_chart","params":{"chart":"热歌榜"},"confidence":"high"}
+放个飙升榜→{"action":"play_chart","params":{"chart":"飙升榜"},"confidence":"high"}
+点名平台的热歌榜→{"action":"play_chart","params":{"chart":"热歌榜","source":"kw"},"confidence":"high"}
+随机播放→{"action":"set_play_mode","params":{"mode":"random"},"confidence":"high"}
+收藏这首歌→{"action":"favorite","params":{"action":"add"},"confidence":"high"}
+取消收藏→{"action":"favorite","params":{"action":"remove"},"confidence":"high"}
+半小时后停止播放→{"action":"sleep_timer","params":{"duration":30},"confidence":"high"}
+30分钟后关闭→{"action":"sleep_timer","params":{"duration":30},"confidence":"high"}
+一个半小时后停→{"action":"sleep_timer","params":{"duration":90},"confidence":"high"}
+再听3首就停→{"action":"sleep_timer","params":{"songs_count":3},"confidence":"high"}
+5首歌后停止播放→{"action":"sleep_timer","params":{"songs_count":5},"confidence":"high"}
+取消定时→{"action":"cancel_sleep_timer","params":{},"confidence":"high"}
+还有多久停→{"action":"query_sleep_timer","params":{},"confidence":"high"}
+继续播放→{"action":"resume","params":{},"confidence":"high"}
+恢复播放→{"action":"resume","params":{},"confidence":"high"}
+播放第300首→{"action":"play_index","params":{"index":300},"confidence":"high"}
+跳到第五十首→{"action":"play_index","params":{"index":50},"confidence":"high"}`;
 
 /**
  * AI 口令分析器
@@ -181,7 +182,6 @@ export class AIAnalyzer {
         confidence: (parsed.confidence === 'high' || parsed.confidence === 'medium' || parsed.confidence === 'low')
           ? parsed.confidence
           : 'low',
-        rawText: parsed.rawText || '',
       };
     } catch {
       songloft.log.warn(`[AIAnalyzer] Direct JSON parse failed, content_chars=${content.length}; trying fallback`);
@@ -226,7 +226,6 @@ export class AIAnalyzer {
       confidence: (parsed.confidence === 'high' || parsed.confidence === 'medium' || parsed.confidence === 'low')
         ? parsed.confidence
         : 'low',
-      rawText: parsed.rawText || '',
     };
   }
 }

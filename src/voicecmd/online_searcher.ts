@@ -136,14 +136,6 @@ interface RemoteSongsResponse {
 export const DIRECT_URL_TTL_MS = 5 * 60_000;
 
 /**
- * 外部源「按引用重搜」的总预算。
- *
- * 和内置源的解析预算对齐（宿主给 /music/url 的调度预算 30s，留 5s 余量）：QuickJS 是单线程
- * 调度器，逐源重搜若各自等到超时，源一多就会把插件的其它调用全堵住。超预算就让宿主走 502 切源。
- */
-const SOURCE_REF_BUDGET_MS = 25_000;
-
-/**
  * 在线歌曲搜索器
  * 封装对用户配置的外部搜索 API（topone）的调用。
  * MIoT 作为中立消费方，不解读 source_data 内部结构，不写死任何插件名。
@@ -387,10 +379,12 @@ export class OnlineSearcher {
   }
 
   /**
-   * 解析型音源（外部源）：按引用重跑一次该源的搜索，拿回新鲜直链。
+   * 解析型音源（外部源）：按引用重跑一次原源的搜索，拿回新鲜直链。
    * 宿主 POST /api/music/url 时由 handler 调用。
    *
-   * 原源优先，其余启用源按配置顺序兜底——源可能被改名/禁用/删掉，或那次搜索本身就是偶发失败。
+   * topone 只是单曲兜底，引用里记下了当时搜到它的那个源；重搜只认这个源——
+   * 换源重搜同一关键词拿到的未必是同一首歌（各源曲库不同），跨源兜底反而会播错歌。
+   * 原源被改名/禁用/删掉即失败，让宿主走 502，不静默换成别的歌。
    */
   async resolveSourceRef(ref: ToponeSongRef): Promise<string> {
     const keyword = (ref.keyword || ref.name || '').trim();
@@ -408,29 +402,15 @@ export class OnlineSearcher {
       : null;
 
     const sources = await this.getEnabledSources();
-    if (sources.length === 0) throw new Error('没有启用的外部搜索源');
+    const source = sources.find((s) => this.sourceIdOf(s) === ref.source_id);
+    if (!source) throw new Error(`引用的外部源已不可用:${ref.source_id}`);
 
     const cfg = await this.configManager.getConfig();
     const timeoutSec = cfg.external_search_timeout > 0 ? cfg.external_search_timeout : 6;
-    const deadline = Date.now() + SOURCE_REF_BUDGET_MS;
-    // sort 是稳定排序：命中原源排到最前，其余保持配置里的优先级
-    const ordered = [...sources].sort(
-      (a, b) => Number(this.sourceIdOf(b) === ref.source_id) - Number(this.sourceIdOf(a) === ref.source_id),
-    );
-
-    for (const source of ordered) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      // 按引用重搜的唯一目的就是拿直链，必须让源端解析（noImport=false）
-      const hit = await this.searchOne(source, keyword, hint, Math.min(timeoutSec * 1000, remaining), false);
-      const url = (hit?.url || '').trim();
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        if (this.sourceIdOf(source) !== ref.source_id) {
-          songloft.log.info(`[OnlineSearcher] ref fallback to source "${source.name || source.id}" for: ${keyword}`);
-        }
-        return url;
-      }
-    }
+    // 按引用重搜的唯一目的就是拿直链，必须让源端解析（noImport=false）
+    const hit = await this.searchOne(source, keyword, hint, timeoutSec * 1000, false);
+    const url = (hit?.url || '').trim();
+    if (url.startsWith('http://') || url.startsWith('https://')) return url;
     throw new Error(`外部源解析失败:${keyword}`);
   }
 
@@ -440,7 +420,7 @@ export class OnlineSearcher {
    *
    * 延迟策略（懒解析）：
    *   1. 歌手搜索 + artistSongs 一次拿全量元数据（~2s），只解析前 preResolve 首直链；
-   *   2. 真正播放到第 N 首时才解析第 N 首，并顺势预解析 N+1、N+2（lookahead），
+   *   2. 真正播放到第 N 首时才解析第 N 首，并顺势预解析下一首（lookahead，深度 1），
    *      于是每首的解析都藏在上一首的播放时间里，首播等待从「N 首之和」降到「2 首」。
    */
   async searchArtistQueue(
@@ -467,48 +447,20 @@ export class OnlineSearcher {
     }
     if (!queue || queue.items.length === 0) return null;
 
-    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
-    if (!resolver) {
-      songloft.log.warn('[OnlineSearcher] lxserver artist queue: no playable url after pre-resolve');
-      return null;
-    }
-
-    const items: OnlineSearchResult[] = queue.items.map((item) => ({
-      title: item.track.name,
-      artist: item.track.singer || queue.artistName,
-      album: item.track.album || undefined,
-      duration: item.track.duration || undefined,
-      cover_url: item.track.cover || undefined,
-      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
-      // 一律带完整引用：'push' 模式用不上，但 'import' 模式靠它代替直链入库。
-      // plugin_entry_path 必须和 source_data 同时给：宿主只认「url 或 (entryPath + source_data)」，
-      // 少一个就整批 400（「第 1 条:必须提供 url 或 (plugin_entry_path + source_data)」），
-      // 歌手队列会因此整体退回单曲搜索。
-      plugin_entry_path: PLUGIN_ENTRY_PATH,
-      source_data: buildSongRef(item.track, item.playable?.type),
-      hit_source: 'lxserver',
-    }));
-
-    songloft.log.info(
-      `[OnlineSearcher] lxserver artist queue "${queue.artistName}" total=${queue.total} ` +
-      `take=${items.length} mode=${importMode ? 'import' : 'push'} preResolved=${resolver.preResolved}`,
-    );
-
-    return {
-      artistName: queue.artistName,
-      total: queue.total,
-      mode: importMode ? 'import' : 'push',
-      items,
-      peekUrl: resolver.peekUrl,
-      resolveUrl: resolver.resolveUrl,
-    };
+    return this.buildLxQueue(queue, {
+      importMode,
+      preResolve,
+      label: queue.artistName,
+      artistFallback: queue.artistName,
+      kind: 'artist',
+    });
   }
 
   /**
    * 在线队列的懒解析核心（歌手队列 / 榜单队列共用）。
    *
    * 直链是签名 CDN，解析那一刻开始倒计时：带解析时刻做 TTL 判定（过期必须重解析），
-   * inflight 去重避免同一首并发解析，lookahead 解析 i 时预取 i+1/i+2（不递归）。
+   * inflight 去重避免同一首并发解析，lookahead 解析 i 时只预取 i+1（不递归，避免预太早拿过期链）。
    * importMode 下不解析任何直链（宿主回调现取），首批失败返回 null 让上层回退。
    */
   private async createQueueResolver(
@@ -546,9 +498,10 @@ export class OnlineSearcher {
         inflight.set(index, pending);
       }
       const url = await pending;
+      // 只预取下一首：签名直链 TTL 只有 5 分钟，预两首在长时间暂停后更容易拿到过期链接；
+      // 深度 1 已足以把解析藏在上一首的播放时间里（播 N 时解析 N+1）。
       if (lookahead) {
         void resolveOne(index + 1, false).catch(() => undefined);
-        void resolveOne(index + 2, false).catch(() => undefined);
       }
       return url;
     };
@@ -571,6 +524,66 @@ export class OnlineSearcher {
       peekUrl: freshUrl,
       resolveUrl: (index: number) => (importMode ? Promise.resolve('') : resolveOne(index, true)),
       preResolved: resolved.size,
+    };
+  }
+
+  /**
+   * 三种 lxserver 队列（歌手/榜单/专辑）的公共收尾：懒解析 + 曲目映射 + 组装返回。
+   * 差异只在「实际命中的标签名 / 曲目缺歌手时的回退 / 日志字段」，由 shape 传入。
+   */
+  private async buildLxQueue(
+    queue: LXArtistQueue | LXChartQueue | LXAlbumQueue,
+    shape: {
+      importMode: boolean;
+      preResolve: number;
+      /** 队列标签（歌手名/榜名/专辑名），播放链路据此生成队列名 */
+      label: string;
+      /** 曲目缺歌手名时的回退 */
+      artistFallback: string;
+      /** 日志用的队列种类 */
+      kind: 'artist' | 'chart' | 'album';
+      /** 日志补充字段（榜单的 source、专辑的 artist/source） */
+      extraLog?: string;
+      /** 专辑曲目缺 album 时的回退（仅专辑队列传） */
+      albumFallback?: string;
+    },
+  ): Promise<OnlineArtistQueue | null> {
+    const { importMode, preResolve } = shape;
+    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
+    if (!resolver) {
+      songloft.log.warn(`[OnlineSearcher] lxserver ${shape.kind} queue: no playable url after pre-resolve`);
+      return null;
+    }
+
+    const items: OnlineSearchResult[] = queue.items.map((item) => ({
+      title: item.track.name,
+      artist: item.track.singer || shape.artistFallback,
+      album: item.track.album || shape.albumFallback || undefined,
+      duration: item.track.duration || undefined,
+      cover_url: item.track.cover || undefined,
+      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
+      // 一律带完整引用：'push' 模式用不上，但 'import' 模式靠它代替直链入库。
+      // plugin_entry_path 必须和 source_data 同时给：宿主只认「url 或 (entryPath + source_data)」，
+      // 少一个就整批 400（「第 1 条:必须提供 url 或 (plugin_entry_path + source_data)」），
+      // 队列会因此整体退回单曲搜索。
+      plugin_entry_path: PLUGIN_ENTRY_PATH,
+      source_data: buildSongRef(item.track, item.playable?.type),
+      hit_source: 'lxserver',
+    }));
+
+    songloft.log.info(
+      `[OnlineSearcher] lxserver ${shape.kind} queue "${shape.label}" ${shape.extraLog ?? ''}` +
+      `total=${queue.total} take=${items.length} mode=${importMode ? 'import' : 'push'} ` +
+      `preResolved=${resolver.preResolved}`,
+    );
+
+    return {
+      artistName: shape.label,
+      total: queue.total,
+      mode: importMode ? 'import' : 'push',
+      items,
+      peekUrl: resolver.peekUrl,
+      resolveUrl: resolver.resolveUrl,
     };
   }
 
@@ -600,38 +613,14 @@ export class OnlineSearcher {
     }
     if (!queue || queue.items.length === 0) return null;
 
-    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
-    if (!resolver) {
-      songloft.log.warn('[OnlineSearcher] lxserver chart queue: no playable url after pre-resolve');
-      return null;
-    }
-
-    const items: OnlineSearchResult[] = queue.items.map((item) => ({
-      title: item.track.name,
-      artist: item.track.singer || queue.chartName,
-      album: item.track.album || undefined,
-      duration: item.track.duration || undefined,
-      cover_url: item.track.cover || undefined,
-      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
-      plugin_entry_path: PLUGIN_ENTRY_PATH,
-      source_data: buildSongRef(item.track, item.playable?.type),
-      hit_source: 'lxserver',
-    }));
-
-    songloft.log.info(
-      `[OnlineSearcher] lxserver chart queue "${queue.chartName}" source=${queue.source} ` +
-      `total=${queue.total} take=${items.length} mode=${importMode ? 'import' : 'push'} ` +
-      `preResolved=${resolver.preResolved}`,
-    );
-
-    return {
-      artistName: queue.chartName,
-      total: queue.total,
-      mode: importMode ? 'import' : 'push',
-      items,
-      peekUrl: resolver.peekUrl,
-      resolveUrl: resolver.resolveUrl,
-    };
+    return this.buildLxQueue(queue, {
+      importMode,
+      preResolve,
+      label: queue.chartName,
+      artistFallback: queue.chartName,
+      kind: 'chart',
+      extraLog: `source=${queue.source} `,
+    });
   }
 
   /**
@@ -662,39 +651,16 @@ export class OnlineSearcher {
     }
     if (!queue || queue.items.length === 0) return null;
 
-    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
-    if (!resolver) {
-      songloft.log.warn('[OnlineSearcher] lxserver album queue: no playable url after pre-resolve');
-      return null;
-    }
-
-    const items: OnlineSearchResult[] = queue.items.map((item) => ({
-      title: item.track.name,
-      artist: item.track.singer || queue.artistName,
-      album: item.track.album || queue.albumName,
-      duration: item.track.duration || undefined,
-      cover_url: item.track.cover || undefined,
-      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
-      plugin_entry_path: PLUGIN_ENTRY_PATH,
-      source_data: buildSongRef(item.track, item.playable?.type),
-      hit_source: 'lxserver',
-    }));
-
-    songloft.log.info(
-      `[OnlineSearcher] lxserver album queue "${queue.albumName}" artist="${queue.artistName}" ` +
-      `source=${queue.source} total=${queue.total} take=${items.length} ` +
-      `mode=${importMode ? 'import' : 'push'} preResolved=${resolver.preResolved}`,
-    );
-
-    // artistName 复用为「队列标签」，播放链路据此生成队列名（专辑名）
-    return {
-      artistName: queue.albumName,
-      total: queue.total,
-      mode: importMode ? 'import' : 'push',
-      items,
-      peekUrl: resolver.peekUrl,
-      resolveUrl: resolver.resolveUrl,
-    };
+    return this.buildLxQueue(queue, {
+      importMode,
+      preResolve,
+      // artistName 复用为「队列标签」，播放链路据此生成队列名（专辑名）
+      label: queue.albumName,
+      artistFallback: queue.artistName,
+      albumFallback: queue.albumName,
+      kind: 'album',
+      extraLog: `artist="${queue.artistName}" source=${queue.source} `,
+    });
   }
 
   /**
@@ -966,30 +932,6 @@ export class OnlineSearcher {
 
     songloft.log.info('[OnlineSearcher] Playing online song: ' + song.title + ' - ' + song.artist + ' url=' + playUrl);
     return true;
-  }
-
-  /**
-   * 在线搜索歌曲并推送到音箱播放，同时导入到本地数据库
-   *
-   * @param keyword       搜索关键词
-   * @param hint         可选的歌曲提示（title/artist/duration）
-   * @param accountId    平台账号ID
-   * @param deviceId     设备ID
-   * @param minaService  MinaService 实例（用于推送URL）
-   * @returns 是否成功推送播放
-   */
-  async searchAndPlay(
-    keyword: string,
-    hint: { title: string; artist?: string; duration?: number } | null,
-    accountId: string,
-    deviceId: string,
-    minaService: MinaService,
-  ): Promise<boolean> {
-    const song = await this.search(keyword, hint);
-    if (!song) {
-      return false;
-    }
-    return await this.playSearchResult(song, accountId, deviceId, minaService);
   }
 
   /**

@@ -181,7 +181,7 @@ test('榜单首批直链全部失败时返回 null（交给上层提示）', asy
   assert.equal(await searcher.searchChartQueue('热歌榜', { preResolve: 2 }), null);
 });
 
-test('榜单队列懒解析：取第 N 首时顺带预解析后 2 首', async t => {
+test('榜单队列懒解析：取第 N 首时只预解析下一首（深度 1，避免签名链过期）', async t => {
   let urlCalls = 0;
   const { searcher, requests } = fixture(t, {
     handler: (url) => {
@@ -200,9 +200,9 @@ test('榜单队列懒解析：取第 N 首时顺带预解析后 2 首', async t 
   assert.equal(urlCalls, 1, '首批只解析 1 首');
   await queue.resolveUrl(2);
   await new Promise(resolve => setImmediate(resolve));
-  // 解析第 2 首时 lookahead 预解析 3、4；加上首批 1 首 = 4 次
-  assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 4);
+  // 解析第 2 首时 lookahead 只预解析 3；加上首批 1 首 = 3 次
+  assert.equal(requests.filter(r => r.url.includes('/api/music/url')).length, 3);
   assert.ok(queue.peekUrl(3), '第 3 首已 lookahead 预解析');
-  assert.ok(queue.peekUrl(4), '第 4 首已 lookahead 预解析');
+  assert.equal(queue.peekUrl(4), '', '深度 1，第 4 首不预解析');
   assert.equal(queue.peekUrl(5), '', '第 5 首尚未解析');
 });
