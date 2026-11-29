@@ -1984,6 +1984,33 @@ export function App() {
     navigation.wideLayout = width >= 600;
   }, [width]);
   useEffect(() => onThemeChange(setTheme), []);
+  // 宿主把手机音量键转发成网页 keydown 时，用它控制当前音箱音量。
+  // 普通浏览器收不到物理音量键，这段监听不会生效，界面上的音量条仍可正常调节。
+  useEffect(() => {
+    const root = globalThis as any;
+    if (typeof root.addEventListener !== "function") return;
+    let lastVolumeKeyAt = 0;
+    const onVolumeKey = (event: any) => {
+      if (!navigation.hostVisible) return;
+      const key = String(event?.key ?? "");
+      const code = Number(event?.keyCode || event?.which || 0);
+      const up = key === "AudioVolumeUp" || key === "VolumeUp" || code === 175;
+      const down = key === "AudioVolumeDown" || key === "VolumeDown" || code === 174;
+      if (!up && !down) return;
+      event?.preventDefault?.();
+      const now = Date.now();
+      if (now - lastVolumeKeyAt < 120) return;
+      lastVolumeKeyAt = now;
+      const current = Number(state.player.volume ?? 0);
+      void store.setVolume(Math.max(0, Math.min(100, current + (up ? 5 : -5))));
+    };
+    root.addEventListener("keydown", onVolumeKey);
+    root.addEventListener("keypress", onVolumeKey);
+    return () => {
+      root.removeEventListener?.("keydown", onVolumeKey);
+      root.removeEventListener?.("keypress", onVolumeKey);
+    };
+  }, []);
   useEffect(() => {
     const back = installHostBack();
     void store.initialize();
