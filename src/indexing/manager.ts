@@ -298,6 +298,9 @@ const ARTIST_RESOLVE_BUDGET_MS = 12_000;
 const ARTIST_NAMES_TIMEOUT_MS = 15_000;
 const ARTIST_SONGS_TIMEOUT_MS = 6_000;
 
+/** 歌手点歌时并行拉取歌单详情的上限，避免一次打满宿主接口。 */
+const ARTIST_PLAYLIST_CONCURRENCY = 4;
+
 /** /songs?artist= 的取歌上限（宿主 MaxPaginationLimit，即「一次拿全」）。 */
 const ARTIST_SONGS_PAGE_LIMIT = 100000;
 
@@ -1280,18 +1283,35 @@ export class IndexingManager {
       ids.add(loc.songId);
     }
 
-    for (const [plId, songIds] of byPlaylist) {
-      if (!isCurrent()) return [];
-      try {
-        const plSongs = await songloft.playlists.getSongs(plId, { limit: 100000 });
-        if (!Array.isArray(plSongs)) continue;
-        for (const s of plSongs) {
-          if (!songIds.has(s.id) || seenIds.has(s.id)) continue;
-          seenIds.add(s.id);
-          fullSongs.push(s);
+    // 歌单详情限流并发：各歌单的 getSongs 无依赖，串行拉在歌单多时是主要延迟来源。
+    // 并发拉取但按 byPlaylist 的插入顺序归位，保持「歌单 → 歌单内原始顺序」+ 跨歌单去重
+    // 的既有口径；个别歌单失败只跳过自己，不阻断其余。
+    const playlistIds = Array.from(byPlaylist.keys());
+    const playlistSongs: (any[] | null)[] = new Array(playlistIds.length).fill(null);
+    let nextPlaylist = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(ARTIST_PLAYLIST_CONCURRENCY, playlistIds.length) }, async () => {
+        while (nextPlaylist < playlistIds.length && isCurrent()) {
+          const index = nextPlaylist++;
+          const plId = playlistIds[index];
+          try {
+            const plSongs = await songloft.playlists.getSongs(plId, { limit: 100000 });
+            if (Array.isArray(plSongs)) playlistSongs[index] = plSongs;
+          } catch (e) {
+            songloft.log.warn(`[IndexingManager] loadArtistSongs: failed to load playlist ${plId}: ${String(e)}`);
+          }
         }
-      } catch (e) {
-        songloft.log.warn(`[IndexingManager] loadArtistSongs: failed to load playlist ${plId}: ${String(e)}`);
+      }),
+    );
+    if (!isCurrent()) return [];
+    for (let i = 0; i < playlistIds.length; i++) {
+      const plSongs = playlistSongs[i];
+      if (!plSongs) continue;
+      const songIds = byPlaylist.get(playlistIds[i])!;
+      for (const s of plSongs) {
+        if (!songIds.has(s.id) || seenIds.has(s.id)) continue;
+        seenIds.add(s.id);
+        fullSongs.push(s);
       }
     }
 
@@ -1345,15 +1365,16 @@ export class IndexingManager {
     const query = (artistName || '').trim();
     if (!query || !isCurrent()) return [];
 
-    // 基础：歌单缓存 + 全曲库索引（含不属于任何歌单的独立导入歌）。这一步不能省：
-    // 新导入的 remote 歌不在 song_artists 里，宿主名录/精确过滤查不到它们。
+    // 两条链路无数据依赖：索引扫描（歌单缓存 + 全曲库索引）与宿主名录增量并行发起，
+    // 总耗时从 t1+t2 降为 max(t1,t2)。索引扫描不能省——新导入的 remote 歌不在
+    // song_artists 里，宿主名录/精确过滤查不到它们。各自内部的 isCurrent 短路仍在，
+    // 取消时两条都返回空，合并后自然为空；名录失败/未命中同样返回空，行为不变。
     const locs = this.findSongsByArtist(query, { includeLibrary: true });
-    const fromIndex = await this.loadArtistSongs(locs, isCurrent);
+    const [fromIndex, fromHost] = await Promise.all([
+      this.loadArtistSongs(locs, isCurrent),
+      this.resolveArtistSongsFromNames(query, isCurrent),
+    ]);
     if (!isCurrent()) return [];
-
-    // 增量：宿主名录 + 精确取歌，补索引上限之外的歌；失败/未命中自然返回空数组
-    const fromHost = await this.resolveArtistSongsFromNames(query, isCurrent);
-    if (!isCurrent()) return fromIndex;
 
     // 按 id 去重合并：索引结果在前（保持「歌单内 → 独立导入」的旧顺序），名录增量在后
     const seen = new Set<number>();

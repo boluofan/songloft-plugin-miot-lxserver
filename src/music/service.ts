@@ -382,6 +382,12 @@ export class MusicCommandService {
     if (options.current?.() === false) return false;
     let aiAnalysisFailed = false;
     if (this.aiAnalysisAvailable(aiConfig)) {
+      // AI 解析要等模型返回（可达数秒），与索引就绪无数据依赖：趁这段时间幂等预热索引。
+      // waitForReady 只触发 refresh（内部有 pendingRefreshPromise 去重），不触碰歌单缓存闩锁，
+      // 因此即使最终 action 不是点歌也无副作用；冷启动首批点歌时 executePlayArtist 里的
+      // waitForReady 可直接命中已就绪的索引，省去串行等待。稳态索引已 ready 时为零成本。
+      // 预热是 fire-and-forget，不阻塞主流程；mock 未实现时可选链跳过。
+      void this.indexingManager?.waitForReady?.(INDEX_READY_WAIT_MS)?.catch(() => {});
       songloft.log.info(`[MusicCommandService] [AI] Analyzing query="${query}"`);
       const aiResult = await this.aiAnalyzer.analyze(query, aiConfig, options.current, JSON.stringify([accountId, msg.device_id]));
       if (options.current?.() === false) return false;
