@@ -288,14 +288,16 @@ test('custom search keywords protect their argument from longer control keywords
   ]);
 });
 
-test('disabled search commands do not protect names from enabled controls', async () => {
+test('disabled search commands protect names from enabled controls on the live voice path', async () => {
   const commands = defaults.getDefaultVoiceCommands();
   commands.find(command => command.type === 'play_playlist').enabled = false;
   const { engine, actions } = createEngine(commands);
+  // 白名单要求整句精确匹配：「继续听」不能截走「播放歌单继续听」这类长句。
   await handleQuery(engine, '播放歌单继续听');
+  assert.deepEqual(actions, []);
+  // 测试页的 testCommand 是独立预览路径，仍按原规则匹配返回，不影响真实口令行为。
   const result = await engine.testCommand('播放歌单继续听', 'speaker');
   assert.equal(result.commandType, 'resume');
-  assert.deepEqual(actions, [{ type: 'resume' }, { type: 'resume' }]);
 });
 
 test('built-in stop remains available through both entries when configured stop is disabled', async () => {

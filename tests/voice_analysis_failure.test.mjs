@@ -285,4 +285,18 @@ test('descriptive artist phrasing prefers AI over local keyword matching', async
   await f.dispatcher.dispatch(conversation(query), query, () => true);
   assert.deepEqual(executed, ['play_artist']);
 });
+
+for (const [query, type] of [['停止播放', 'stop'], ['下一首。', 'next'], ['取消定时', 'cancel_sleep_timer']]) {
+  test(`exact whitelist command stays local with AI enabled: ${query}`, async t => {
+    const f = fixture(t);
+    f.engine.configManager.getVoiceCommands = async () => getDefaultVoiceCommands();
+    const executed = [];
+    f.engine.executeCommand = async result => { executed.push(result.command.type); return null; };
+    f.engine.executeAIResult = async result => { executed.push(`ai:${result.action}`); };
+    const analysis = { action: 'play_song', params: { name: '晴天' }, confidence: 'high' };
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify(analysis) } }] }));
+    await f.engine.handleMessage(conversation(query));
+    assert.deepEqual(executed, [type]);
+  });
+}
 }
