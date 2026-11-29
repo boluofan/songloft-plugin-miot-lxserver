@@ -77,6 +77,8 @@ const defaultConfig: MiotConfig = {
     searchTimeout: 6,
     urlTimeout: 12,
     artist_queue_enabled: false,
+    playlist_sync_enabled: false,
+    playlist_sync_interval_minutes: 60,
   },
 };
 

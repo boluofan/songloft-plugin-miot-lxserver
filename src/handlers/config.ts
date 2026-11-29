@@ -16,6 +16,7 @@ import { DEFAULT_MUSIC_API_MODELS } from '../mina/constants';
 import { validateAIHeaders } from '../utils/ai_headers';
 import { normalizeLXServerConfig } from '../lxserver/types';
 import { LxServerProvider } from '../lxserver/provider';
+import type { PlaylistSyncService } from '../lxserver/playlist_sync';
 import { OnlineSearcher } from '../voicecmd/online_searcher';
 
 import { normalizeSongMatchThreshold } from '../indexing/song_match';
@@ -89,6 +90,7 @@ export function registerConfigHandlers(
   scheduler: Scheduler,
   voiceEngine: VoiceEngine,
   memoryService: MemoryService,
+  playlistSync?: PlaylistSyncService,
 ): void {
   // GET /config - 获取配置
   router.get('/config', async (req: HTTPRequest) => {
@@ -484,6 +486,8 @@ export function registerConfigHandlers(
       await configManager.saveConfig(config);
       // 歌词提供者随内置 lxserver 源开关联动：关源即停止提供歌词。
       syncLyricProvider(config);
+      // 用户歌单同步按最新开关/周期重启心跳（关闭即停）
+      if (playlistSync) void playlistSync.syncFromConfig();
       if (body.hourly_chime_resume_enabled === false) {
         voiceEngine.cancelHourlyResumes();
       }

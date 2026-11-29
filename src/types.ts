@@ -223,6 +223,10 @@ export interface LXServerSettings {
   urlTimeout: number;
   /** 本地没有该歌手时，是否用内置 lxserver 播放该歌手的热门歌曲队列（仅 tx/wy 支持） */
   artist_queue_enabled: boolean;
+  /** 是否周期性把用户歌单（收藏 + 自建）同步到宿主曲库 */
+  playlist_sync_enabled: boolean;
+  /** 同步周期（分钟），1~1440 */
+  playlist_sync_interval_minutes: number;
 }
 
 // ===== 定时任务 =====

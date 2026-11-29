@@ -71,6 +71,8 @@ export interface LXServerConfig {
   searchTimeout: number;
   urlTimeout: number;
   artist_queue_enabled: boolean;
+  playlist_sync_enabled: boolean;
+  playlist_sync_interval_minutes: number;
 }
 
 export interface SearchSource {

@@ -185,6 +185,9 @@ const pageState = {
       String(state.config.lxserver.searchTimeout ?? 6),
     );
     const lxUrlTimeout = ref(String(state.config.lxserver.urlTimeout ?? 12));
+    const lxSyncInterval = ref(
+      String(state.config.lxserver.playlist_sync_interval_minutes ?? 60),
+    );
     watch(
       () => state.config.lxserver.searchTimeout,
       (value) => {
@@ -195,6 +198,12 @@ const pageState = {
       () => state.config.lxserver.urlTimeout,
       (value) => {
         lxUrlTimeout.value = String(value);
+      },
+    );
+    watch(
+      () => state.config.lxserver.playlist_sync_interval_minutes,
+      (value) => {
+        lxSyncInterval.value = String(value ?? 60);
       },
     );
     const webhookName = ref('');
@@ -814,7 +823,7 @@ const pageState = {
       saveLxserver({ sources: next });
     }
     function saveLxNumber(
-      key: 'searchTimeout' | 'urlTimeout',
+      key: 'searchTimeout' | 'urlTimeout' | 'playlist_sync_interval_minutes',
       raw: string,
       min: number,
       max: number,
@@ -825,7 +834,8 @@ const pageState = {
         Math.min(max, Number.isNaN(parsed) ? min : parsed),
       );
       if (key === 'searchTimeout') lxSearchTimeout.value = String(value);
-      else lxUrlTimeout.value = String(value);
+      else if (key === 'urlTimeout') lxUrlTimeout.value = String(value);
+      else lxSyncInterval.value = String(value);
       saveLxserver({ [key]: value } as Partial<LXServerConfig>);
     }
     async function refreshSearchProviders(): Promise<void> {
@@ -902,6 +912,7 @@ const pageState = {
       externalSearchTimeout,
       lxSearchTimeout,
       lxUrlTimeout,
+      lxSyncInterval,
       lxSourceOrder,
       lxSourcesDisplay,
       toggleLxSource,
@@ -2018,6 +2029,22 @@ export default function VoiceSettings(props: any) {
             ></SlSwitch>
           </SettingRow>
           <SettingRow
+            title="同步用户歌单"
+            subtitle="周期性把收藏与自建歌单同步到宿主曲库，一单一歌单；只补新歌，不删除已有歌曲。需填写用户 Token"
+          >
+            <SlSwitch
+              aria-label="同步用户歌单"
+              modelValue={vm.state.config.lxserver.playlist_sync_enabled}
+              disabled={
+                !vm.state.config.lxserver.enabled ||
+                !vm.state.config.lxserver.token
+              }
+              onUpdateModelValue={($event: any) => {
+                vm.saveLxserver({ playlist_sync_enabled: !!$event });
+              }}
+            ></SlSwitch>
+          </SettingRow>
+          <SettingRow
             title="音质降级"
             subtitle="高音质无直链时自动尝试较低音质；关闭则只请求选定音质"
           >
@@ -2167,6 +2194,31 @@ export default function VoiceSettings(props: any) {
                   }}
                   onChange={($event: any) => {
                     vm.saveLxNumber('urlTimeout', vm.lxUrlTimeout, 3, 60);
+                  }}
+                ></SlInput>
+              </NativeView>
+              <NativeView className="field">
+                <NativeView className="field-label">
+                  <text>歌单同步周期（分钟）</text>
+                </NativeView>
+                <SlInput
+                  modelValue={vm.lxSyncInterval}
+                  type="number"
+                  min={1}
+                  max={1440}
+                  step={1}
+                  unit="分钟"
+                  aria-label="歌单同步周期"
+                  onUpdateModelValue={($event: any) => {
+                    vm.lxSyncInterval = $event;
+                  }}
+                  onChange={($event: any) => {
+                    vm.saveLxNumber(
+                      'playlist_sync_interval_minutes',
+                      vm.lxSyncInterval,
+                      1,
+                      1440,
+                    );
                   }}
                 ></SlInput>
               </NativeView>

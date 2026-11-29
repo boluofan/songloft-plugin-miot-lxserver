@@ -19,6 +19,7 @@ import {
   type LXServerConfig,
   type LXSource,
   type LXTrack,
+  type LXUserPlaylist,
 } from './types';
 
 /** 音质阶梯降级（对齐 fnmusic 文档04 §2） */
@@ -350,6 +351,76 @@ export class LxServerClient {
     );
     const list = unwrapSearchList<Record<string, unknown>>(r, 'leaderboard/list');
     return list.map((item) => this.toTrack(item));
+  }
+
+  /**
+   * 用户歌单：GET /api/user/list（需 token，匿名无意义）。
+   * 只取「我的收藏」+ 自建歌单；试听列表(defaultList)是系统临时列表，跳过。
+   * 服务端一次全量返回，曲目内嵌在 loveList / userList[i].list，无分页。
+   */
+  async userPlaylists(): Promise<LXUserPlaylist[]> {
+    if (!this.userToken) return [];
+    const r = await this.reqJSON<unknown>(
+      '/api/user/list',
+      { method: 'GET' },
+      this.cfg.searchTimeout * 1000,
+    );
+    if (!r || typeof r !== 'object') return [];
+    const data = r as Record<string, unknown>;
+    const out: LXUserPlaylist[] = [];
+
+    const love = Array.isArray(data.loveList) ? data.loveList as Record<string, unknown>[] : [];
+    if (love.length > 0) {
+      out.push({ id: 'love', name: '我的收藏', system: true, songs: this.toUserTracks(love) });
+    }
+
+    const custom = Array.isArray(data.userList) ? data.userList as Record<string, unknown>[] : [];
+    for (const list of custom) {
+      const songs = Array.isArray(list.list) ? list.list as Record<string, unknown>[] : [];
+      const id = String(list.id ?? list.name ?? '');
+      const name = String(list.name ?? list.id ?? '未命名');
+      if (!name || songs.length === 0) continue;
+      out.push({ id, name, system: false, songs: this.toUserTracks(songs) });
+    }
+
+    // 老格式兼容：既无 loveList 也无 userList 时，defaultList / list / 裸数组当收藏
+    if (out.length === 0) {
+      const fallback = Array.isArray(data.defaultList) ? data.defaultList as Record<string, unknown>[]
+        : Array.isArray(data.list) ? data.list as Record<string, unknown>[]
+        : Array.isArray(r) ? r as Record<string, unknown>[]
+        : [];
+      if (fallback.length > 0) {
+        out.push({ id: 'love', name: '我的收藏', system: true, songs: this.toUserTracks(fallback) });
+      }
+    }
+    return out;
+  }
+
+  /** 用户歌单曲目 → LXTrack：meta 是完整 songInfo，直链解析必须原样回传 */
+  private toUserTracks(items: Record<string, unknown>[]): LXTrack[] {
+    const out: LXTrack[] = [];
+    for (const item of items) {
+      const meta = item.meta && typeof item.meta === 'object' && !Array.isArray(item.meta)
+        ? item.meta as Record<string, unknown>
+        : item;
+      const merged: Record<string, unknown> = { ...meta };
+      // 顶层补 meta 的空缺（老版本条目可能只有简字段）
+      for (const key of ['source', 'name', 'singer', 'interval', 'img', 'cover', 'albumName', 'album', 'types', 'songmid', 'hash', 'copyrightId', 'musicId', 'id']) {
+        if (merged[key] === undefined || merged[key] === '' || merged[key] === null) {
+          if (item[key] !== undefined) merged[key] = item[key];
+        }
+      }
+      // 收藏条目的 id 常带平台前缀（tx_xxx），不能当平台主 ID 存进引用
+      const topId = String(item.id ?? '');
+      const prefix = /^[a-z]{2}_/.exec(topId);
+      if (prefix && (!merged.id || String(merged.id) === topId)) {
+        merged.id = topId.slice(prefix[0].length);
+      }
+      const track = this.toTrack(merged);
+      if (!track.name || !track.id) continue;
+      out.push({ ...track, raw: meta });
+    }
+    return out;
   }
 
   /** 字段归一化：lxserver 搜索的扁平 songInfo → 内部曲目模型（保留 raw 供直链解析） */

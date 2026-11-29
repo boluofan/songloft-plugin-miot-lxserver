@@ -27,6 +27,7 @@ import { getDefaultVoiceCommands } from './voicecmd/engine';
 import { IndexingManager } from './indexing/manager';
 import { MemoryService } from './memory';
 import { DLNAReceivers } from './receiver/receivers';
+import { PlaylistSyncService } from './lxserver/playlist_sync';
 
 // 导入所有handler注册函数
 import { registerAccountHandlers } from './handlers/account';
@@ -115,6 +116,7 @@ let memoryService: MemoryService;
 let dlnaReceiver: DLNAReceivers;
 let aiChat: AIChatService;
 let voiceDispatcher: VoiceDispatcher;
+let playlistSync: PlaylistSyncService;
 
 async function onInit(): Promise<void> {
   songloft.log.info('MIoT 智能音箱插件初始化...');
@@ -142,6 +144,8 @@ async function onInit(): Promise<void> {
   );
   await dlnaReceiver.init();
   memoryService = new MemoryService();
+  // lxserver 用户歌单周期同步：开关与周期由配置决定，设置页保存后立即联动
+  playlistSync = new PlaylistSyncService(configManager);
 
   // 注入状态推送依赖（WebSocket 订阅端点 /status/ws 使用）
   initStatusStream(playlistManagerMap, minaService);
@@ -254,6 +258,7 @@ async function onInit(): Promise<void> {
     scheduler,
     voiceEngine,
     memoryService,
+    playlistSync,
   );
   registerConversationHandlers(router, conversationMonitor, configManager);
   registerScheduleHandlers(router, scheduler, configManager);
@@ -324,6 +329,8 @@ async function onInit(): Promise<void> {
   if (pluginConfig.voice_command_enabled) {
     voiceEngine.setEnabled(true);
   }
+  // 用户歌单同步心跳（内部读配置判断是否启动，关闭时是空操作）
+  void playlistSync.syncFromConfig();
 
   songloft.log.info('MIoT 智能音箱插件初始化完成');
 }
@@ -338,6 +345,7 @@ async function onDeinit(): Promise<void> {
   scheduler?.stop();
   conversationMonitor?.stop();
   playlistManagerMap?.cleanup();
+  playlistSync?.stop();
   authService?.cleanup();
   songloft.log.info('MIoT 智能音箱插件已停止');
 }

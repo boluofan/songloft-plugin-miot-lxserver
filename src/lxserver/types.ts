@@ -1,6 +1,6 @@
 // MIoT 智能音箱插件 - 内置 lxserver 客户端类型
 // 移植自 fnmusic_ext_lxserver（基于最新 lxserver 对接实现），去除飞牛音乐耦合。
-// 首期仅实现搜索 + 直链解析；歌词/歌单、多用户绑定后续在此扩展。
+// 已实现搜索/直链/歌词/歌手/榜单/用户歌单同步；多用户绑定后续在此扩展。
 
 /// <reference types="@songloft/plugin-sdk" />
 
@@ -28,6 +28,8 @@ export function defaultLXServerConfig(): LXServerConfig {
     searchTimeout: 6,
     urlTimeout: 12,
     artist_queue_enabled: false,
+    playlist_sync_enabled: false,
+    playlist_sync_interval_minutes: 60,
   };
 }
 
@@ -54,6 +56,8 @@ export function normalizeLXServerConfig(raw: Partial<LXServerConfig> | null | un
     searchTimeout: clampTimeout(raw.searchTimeout, d.searchTimeout, 1, 30),
     urlTimeout: clampTimeout(raw.urlTimeout, d.urlTimeout, 3, 60),
     artist_queue_enabled: raw.artist_queue_enabled === true,
+    playlist_sync_enabled: raw.playlist_sync_enabled === true,
+    playlist_sync_interval_minutes: clampTimeout(raw.playlist_sync_interval_minutes, d.playlist_sync_interval_minutes, 1, 1440),
   };
 }
 
@@ -71,6 +75,15 @@ export interface LXTrack {
   quality: string;
   /** lxserver 搜索原样返回的完整对象，POST /api/music/url 必须回传它 */
   raw: Record<string, unknown>;
+}
+
+/** lxserver 用户歌单（GET /api/user/list）：只取「我的收藏」+ 自建，跳过试听列表 */
+export interface LXUserPlaylist {
+  /** 'love' 为收藏，其余为自建歌单 id */
+  id: string;
+  name: string;
+  system: boolean;
+  songs: LXTrack[];
 }
 
 /** lxserver 榜单目录条目（GET /api/music/leaderboard/boards） */
