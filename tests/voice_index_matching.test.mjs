@@ -88,6 +88,7 @@ function createEngine(commands = defaults.getDefaultVoiceCommands()) {
   engine.executePlayPlaylist = async name => { actions.push({ type: 'play_playlist', name }); };
   engine.executePlaySong = async name => { actions.push({ type: 'play_song', name }); return null; };
   engine.executePlayArtist = async name => { actions.push({ type: 'play_artist', name }); return null; };
+  engine.executePlayAlbum = async (name, artist) => { actions.push({ type: 'play_album', name, artist }); return null; };
   engine.executePlayIndexNumber = async index => { actions.push({ type: 'play_index', index }); };
   engine.executeNext = async () => { actions.push({ type: 'next' }); };
   engine.executeStop = async () => { actions.push({ type: 'stop' }); };
@@ -439,4 +440,26 @@ test('AI cooldown state is shared with current-scoped request copies', async () 
   assert.ok(engine.aiHealth.cooldownUntil > Date.now());
   assert.equal(engine.aiAnalysisAvailable({ enabled: true }), false);
   assert.equal(scoped.aiAnalysisAvailable({ enabled: true }), false);
+});
+
+// ===== 播放专辑口令（本地规则，AI 关闭时兜底） =====
+
+for (const [query, album] of [
+  ['播放专辑范特西', '范特西'],
+  ['放专辑《叶惠美》', '叶惠美'],
+  ['我想听专辑 11月的萧邦', '11月的萧邦'],
+]) {
+  test(`album voice command routes to play_album: ${query}`, async () => {
+    const { engine, actions } = createEngine();
+    await handleQuery(engine, query);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].type, 'play_album');
+    assert.equal(actions[0].name, album);
+  });
+}
+
+test('album keyword alone does not trigger a lookup', async () => {
+  const { engine, actions } = createEngine();
+  await handleQuery(engine, '播放专辑');
+  assert.deepEqual(actions, [], '没有专辑名时不打 lxserver');
 });

@@ -420,3 +420,120 @@ test('searchArtistQueue：TTL 到期不会误伤未解析的曲目（仍按需�
   assert.equal(urlCallCount(requests), 2 + 2, '只解析未解析过的曲目，不会把整队重刷一遍');
   assert.match(queue.peekUrl(5), /歌6\.mp3$/, '第 6 首由 lookahead 顺手预热');
 });
+
+// ===== 专辑在线歌曲（type=album → albumSongs） =====
+
+const lxAlbum = (overrides = {}) => ({
+  id: 'alb1', name: '范特西', picUrl: 'https://img.test/alb.jpg',
+  artistName: '周杰伦', artistId: 'a1', size: 10, publishTime: '2001-09-14',
+  source: 'wy', ...overrides,
+});
+const lxAlbumSong = (i, overrides = {}) => ({
+  name: `专辑曲${i}`, singer: '周杰伦', source: 'wy', songmid: `s${i}`,
+  interval: '03:50', img: 'https://img.test/s.jpg', types: [{ type: '320k' }],
+  album: '范特西', ...overrides,
+});
+
+/** 专辑队列 fixture：search?type=album 返回 albums，albumSongs 返回 count 首 */
+function albumFixture(t, { lx = lxConfig({ sources: ['wy', 'tx'] }), albums = [lxAlbum()], count = 5, songs, urlHandler } = {}) {
+  let urlCalls = 0;
+  const built = fixture(t, {
+    lx,
+    handler: (url, init) => {
+      if (url.includes('/api/music/search')) return jsonResp(albums);
+      if (url.includes('/api/music/albumSongs')) {
+        const list = songs ?? Array.from({ length: count }, (_, i) => lxAlbumSong(i + 1));
+        return jsonResp({ list, total: list.length, name: '范特西', artistName: '周杰伦', source: 'wy' });
+      }
+      if (url.includes('/api/music/url')) {
+        urlCalls += 1;
+        if (urlHandler) return urlHandler(url, init);
+        const body = JSON.parse(init?.body || '{}');
+        return jsonResp({ url: `https://audio.test/${body.songInfo?.name || 'x'}.mp3`, type: '320k' });
+      }
+      return jsonResp([]);
+    },
+  });
+  return { ...built, urlCalls: () => urlCalls };
+}
+
+test('searchAlbumQueue：命中专辑返回整张曲目，只预解析前 2 首', async t => {
+  const { searcher, requests } = albumFixture(t, { count: 5 });
+  const queue = await searcher.searchAlbumQueue('范特西');
+  assert.ok(queue, '应返回专辑队列');
+  assert.equal(queue.artistName, '范特西', '队列标签用专辑名');
+  assert.equal(queue.total, 5);
+  assert.equal(queue.items.length, 5);
+  assert.equal(queue.items[0].title, '专辑曲1');
+  assert.equal(queue.items[0].album, '范特西');
+  assert.equal(queue.items[0].hit_source, 'lxserver');
+
+  // 请求必须带 type=album 且只打 tx/wy
+  const searchCall = requests.find(r => r.url.includes('/api/music/search'));
+  assert.equal(new URL(searchCall.url).searchParams.get('type'), 'album');
+  assert.equal(urlCallCount(requests), 2, '只预解析前 2 首');
+  assert.match(queue.peekUrl(0), /\.mp3$/);
+  assert.equal(queue.peekUrl(2), '', '第 3 首尚未解析');
+});
+
+test('searchAlbumQueue：专辑重名时用歌手名消歧，选对歌手的专辑', async t => {
+  const { searcher, requests } = albumFixture(t, {
+    albums: [
+      lxAlbum({ id: 'other', name: '范特西', artistName: '某翻唱歌手' }),
+      lxAlbum({ id: 'jay', name: '范特西', artistName: '周杰伦' }),
+    ],
+    count: 3,
+  });
+  await searcher.searchAlbumQueue('范特西', { artist: '周杰伦' });
+  const songsCall = requests.find(r => r.url.includes('/api/music/albumSongs'));
+  assert.ok(songsCall, '应取专辑歌曲');
+  assert.match(songsCall.url, /id=jay/, '选歌手匹配的那张');
+});
+
+test('searchAlbumQueue：只给专辑名、同名多张时按源顺序取第一张', async t => {
+  const { searcher, requests } = albumFixture(t, {
+    albums: [
+      lxAlbum({ id: 'first', name: '范特西', artistName: '甲', source: 'wy' }),
+      lxAlbum({ id: 'second', name: '范特西', artistName: '乙', source: 'tx' }),
+    ],
+    count: 2,
+  });
+  await searcher.searchAlbumQueue('范特西');
+  const songsCall = requests.find(r => r.url.includes('/api/music/albumSongs'));
+  assert.match(songsCall.url, /id=first/);
+});
+
+test('searchAlbumQueue：源不支持专辑能力时返回 null 且不发任何请求', async t => {
+  const { searcher, requests } = albumFixture(t, { lx: lxConfig({ sources: ['kw', 'kg', 'mg'] }) });
+  assert.equal(await searcher.searchAlbumQueue('范特西'), null);
+  assert.equal(requests.length, 0, 'kw/kg/mg 不支持 type=album，直接跳过');
+});
+
+test('searchAlbumQueue：专辑搜不到返回 null', async t => {
+  const { searcher } = albumFixture(t, { albums: [] });
+  assert.equal(await searcher.searchAlbumQueue('不存在的专辑'), null);
+});
+
+test('searchAlbumQueue：专辑曲目为空返回 null', async t => {
+  const { searcher } = albumFixture(t, { songs: [] });
+  assert.equal(await searcher.searchAlbumQueue('范特西'), null);
+});
+
+test('searchAlbumQueue：importMode 不解析任何直链', async t => {
+  const { searcher, requests } = albumFixture(t, { count: 5 });
+  const queue = await searcher.searchAlbumQueue('范特西', { importMode: true });
+  assert.ok(queue);
+  assert.equal(queue.mode, 'import');
+  assert.equal(urlCallCount(requests), 0, '入库形态由宿主解析，插件不预先解析直链');
+  assert.equal(queue.peekUrl(0), '');
+  assert.equal(queue.items[0].plugin_entry_path, 'miot');
+  assert.ok(queue.items[0].source_data, '入库必须带完整引用');
+});
+
+test('searchAlbumQueue：首批直链全失败时返回 null', async t => {
+  const { searcher } = albumFixture(t, {
+    count: 4,
+    urlHandler: () => jsonResp({ error: '音源解析失败' }, 500),
+  });
+  assert.equal(await searcher.searchAlbumQueue('范特西'), null);
+});

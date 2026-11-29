@@ -270,3 +270,65 @@ test('配置归一化：空对象补齐内置源默认值（含歌手队列开�
   assert.deepEqual(cfg.sources, ['kw', 'kg', 'tx', 'wy', 'mg']);
   assert.equal(cfg.searchTimeout, 6);
 });
+
+// ===== 专辑接口（type=album / albumSongs） =====
+
+test('searchAlbums：带 type=album，归一化专辑字段', async t => {
+  const requests = setupFetch(t, () => jsonResp({
+    list: [{
+      id: 'alb1', name: '范特西', picUrl: 'http://y.gtimg.cn/alb.jpg',
+      artistName: '周杰伦', artistId: 'a1', size: 10, publishTime: '2001-09-14', source: 'tx',
+    }],
+    total: 1,
+  }));
+  const client = new LxServerClient(config({ sources: ['tx'] }));
+  const albums = await client.searchAlbums('tx', '范特西');
+  assert.equal(albums.length, 1);
+  assert.equal(albums[0].id, 'alb1');
+  assert.equal(albums[0].name, '范特西');
+  assert.equal(albums[0].artistName, '周杰伦');
+  assert.equal(albums[0].size, 10);
+  assert.equal(albums[0].cover, 'https://y.gtimg.cn/alb.jpg', '封面 http → https');
+  const q = new URL(requests[0].url).searchParams;
+  assert.equal(q.get('type'), 'album');
+  assert.equal(q.get('name'), '范特西');
+});
+
+test('searchAlbums：兼容裸数组与老字段名（mid/songNum）', async t => {
+  setupFetch(t, () => jsonResp([
+    { mid: 'm1', albumName: '老格式', picUrl: 'https://x/y.jpg', singerName: '甲', songNum: 3 },
+  ]));
+  const client = new LxServerClient(config({ sources: ['wy'] }));
+  const albums = await client.searchAlbums('wy', '老格式');
+  assert.equal(albums.length, 1);
+  assert.equal(albums[0].id, 'm1');
+  assert.equal(albums[0].name, '老格式');
+  assert.equal(albums[0].artistName, '甲');
+  assert.equal(albums[0].size, 3);
+});
+
+test('albumSongs：取专辑曲目并复用 toTrack 归一化', async t => {
+  const requests = setupFetch(t, () => jsonResp({
+    list: [
+      { name: '双截棍', singer: '周杰伦', source: 'wy', songmid: 's1', interval: '03:50', types: [{ type: '320k' }] },
+      { name: '简单爱', singer: '周杰伦', source: 'wy', songmid: 's2', interval: '04:30', types: [{ type: '320k' }] },
+    ],
+    total: 2, name: '范特西', artistName: '周杰伦',
+  }));
+  const client = new LxServerClient(config({ sources: ['wy'] }));
+  const tracks = await client.albumSongs('wy', 'alb1');
+  assert.equal(tracks.length, 2);
+  assert.equal(tracks[0].name, '双截棍');
+  assert.equal(tracks[0].id, 's1');
+  assert.equal(tracks[0].duration, 230);
+  assert.ok(tracks[0].raw, '保留原始 songInfo 供直链解析');
+  const q = new URL(requests[0].url).searchParams;
+  assert.equal(q.get('id'), 'alb1');
+  assert.equal(q.get('source'), 'wy');
+});
+
+test('albumSongs：空列表返回空数组', async t => {
+  setupFetch(t, () => jsonResp({ list: [], total: 0 }));
+  const client = new LxServerClient(config());
+  assert.deepEqual(await client.albumSongs('wy', 'nope'), []);
+});

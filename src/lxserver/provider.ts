@@ -6,7 +6,7 @@
 
 import { LxServerClient } from './client';
 import { DEFAULT_LX_SOURCES } from './types';
-import type { LXArtist, LXLeaderboard, LXPlayableUrl, LXServerConfig, LXTrack } from './types';
+import type { LXAlbum, LXArtist, LXLeaderboard, LXPlayableUrl, LXServerConfig, LXTrack } from './types';
 import type { LXSongRef } from './ref';
 import { buildSongRef } from './ref';
 import { normalizeLyric } from './lyric';
@@ -38,6 +38,9 @@ function includesLoose(actual: string, expected: string): boolean {
 
 /** lxserver 能力矩阵：只有 tx/wy 支持 type=singer 与 artistSongs（kw/kg/mg 会返回 500） */
 const ARTIST_SOURCES = new Set(['tx', 'wy']);
+
+/** 专辑能力矩阵：只有 tx/wy 支持 type=album 与 albumSongs（其他源会返回 500） */
+const ALBUM_SOURCES = new Set(['tx', 'wy']);
 
 /** 搜索总预算：QuickJS 单线程，慢源不能把播放/状态推送堵在后面 */
 const SEARCH_BUDGET_MS = 20_000;
@@ -112,6 +115,19 @@ export interface LXChartQueue {
   items: LXQueueItem[];
 }
 
+/** 专辑在线歌曲解析结果（结构与歌手/榜单队列对齐，复用同一套懒解析管线） */
+export interface LXAlbumQueue {
+  /** 实际命中的专辑名（lxserver type=album 返回的 name） */
+  albumName: string;
+  /** 专辑歌手（服务端 artistName，展示/日志用） */
+  artistName: string;
+  /** 命中来源 */
+  source: string;
+  /** 专辑曲目总数（未按 limit 截断） */
+  total: number;
+  items: LXQueueItem[];
+}
+
 /**
  * 榜单名匹配分：精确 > 双向包含；「热歌榜」这类短名要能命中「抖音热歌榜」等长名，
  * 但同档优先更短更贴切的那个（避免「热歌榜」被「欧美热歌榜」抢走）。
@@ -124,6 +140,27 @@ function boardMatchScore(boardName: string, target: string): number {
     return Math.max(10, 50 - Math.abs(actual.length - target.length) * 2);
   }
   return 0;
+}
+
+/**
+ * 专辑名匹配分：精确 > 双向包含。
+ * 专辑重名很常见（同名专辑、精选集、不同歌手同名专辑），所以给了歌手名提示时
+ * 用歌手匹配做加权：歌手也对得上直接拉满，完全对不上的降权，避免选到别人的同名专辑。
+ */
+function albumMatchScore(albumName: string, artistName: string, target: string, artistTarget: string): number {
+  const actual = normalizeText(albumName);
+  if (!actual || !target) return 0;
+  let score = 0;
+  if (actual === target) score = 100;
+  else if (actual.includes(target) || target.includes(actual)) {
+    score = Math.max(10, 50 - Math.abs(actual.length - target.length) * 2);
+  }
+  if (score === 0) return 0;
+  // 没给歌手提示：只按专辑名打分
+  if (!artistTarget) return score;
+  // 给了歌手提示：歌手对得上加权、对不上降权（仍保留，靠歌单人也可播）
+  if (includesLoose(artistName, artistTarget)) return score + 200;
+  return Math.max(5, Math.floor(score / 2));
 }
 
 /** 直链可播性：音箱（player_play_url）只可靠播放 mp3；其余交给播放链路的转码代理。
@@ -509,6 +546,122 @@ export class LxServerProvider {
     return {
       chartName: best.board.name,
       source: String(best.board.source),
+      total: bestTracks.length,
+      items,
+    };
+  }
+
+  /**
+   * 专辑歌曲：专辑名（可选歌手名）→ 该专辑的曲目列表。
+   *
+   * 只支持 tx/wy（其他源 type=album 会 500）。按用户配置的 sources 顺序逐源搜专辑，
+   * 用专辑名 + 可选歌手名打分挑最贴近的一张，再取 albumSongs。
+   * 首批只解析 preResolve 首直链，其余交给播放链路临播前补（与歌手/榜单队列同款懒解析）。
+   */
+  async albumQueue(
+    name: string,
+    artist?: string,
+    limit = 30,
+    preResolve = 2,
+  ): Promise<LXAlbumQueue | null> {
+    this.lastMissReason = null;
+    if (!this.isConfigured()) return null;
+    const query = name.replace(/\s+/g, ' ').trim();
+    const target = normalizeText(query);
+    if (!target) return null;
+    const artistTarget = normalizeText(String(artist ?? '').trim());
+
+    const sources = this.cfg.sources.filter((s) => ALBUM_SOURCES.has(s));
+    if (sources.length === 0) {
+      this.lastMissReason = 'no_candidates';
+      songloft.log.info('[LxServerProvider] album queue: no tx/wy source enabled, skip');
+      return null;
+    }
+
+    // 跨源收集候选，按分数挑；同分按配置源顺序（先配的先）。
+    const candidates: Array<{ album: LXAlbum; source: string; score: number; order: number }> = [];
+    let order = 0;
+    for (const source of sources) {
+      let albums: LXAlbum[];
+      try {
+        albums = await this.client.searchAlbums(source, query, 10);
+      } catch (e) {
+        songloft.log.warn(`[LxServerProvider] album queue search ${source} failed: ${String(e)}`);
+        continue;
+      }
+      for (const album of albums) {
+        const score = albumMatchScore(album.name, album.artistName, target, artistTarget);
+        if (score > 0) candidates.push({ album, source, score, order: order++ });
+      }
+    }
+    if (candidates.length === 0) {
+      this.lastMissReason = 'no_candidates';
+      songloft.log.info('[LxServerProvider] album queue: no album matched for ' + name);
+      return null;
+    }
+    candidates.sort((a, b) => b.score - a.score || a.order - b.order);
+
+    // 从最高分往下取曲目：命中但曲目为空/接口失败时继续试下一个候选。
+    let best: { album: LXAlbum; source: string; score: number } | null = null;
+    let bestTracks: LXTrack[] = [];
+    for (const candidate of candidates.slice(0, 5)) {
+      let tracks: LXTrack[];
+      try {
+        tracks = (await this.client.albumSongs(candidate.source, candidate.album.id))
+          .filter((t) => !!t.id && !!t.name);
+      } catch (e) {
+        songloft.log.warn(
+          `[LxServerProvider] album queue songs ${candidate.source}/${candidate.album.id} failed: ${String(e)}`,
+        );
+        continue;
+      }
+      if (tracks.length > 0) {
+        best = candidate;
+        bestTracks = tracks;
+        break;
+      }
+    }
+
+    if (!best || bestTracks.length === 0) {
+      this.lastMissReason = 'no_candidates';
+      songloft.log.info('[LxServerProvider] album queue: no album has songs for ' + name);
+      return null;
+    }
+
+    const take = Math.max(1, Math.min(100, limit));
+    const items: LXQueueItem[] = bestTracks.slice(0, take).map((track) => ({ track }));
+
+    // preResolve=0 表示入库型：不需要直链，宿主播放时自己回调解析。
+    const plan = Math.max(0, Math.min(take, preResolve));
+    if (plan > 0) {
+      await Promise.all(
+        items.slice(0, plan).map(async (item) => {
+          try {
+            item.playable = await this.client.resolveUrlLadder(item.track.raw);
+          } catch (e) {
+            songloft.log.warn(
+              `[LxServerProvider] album queue url failed for ${item.track.name}: ${String(e)}`,
+            );
+          }
+        }),
+      );
+    }
+
+    const playableCount = items.filter((i) => !!i.playable).length;
+    if (plan > 0 && playableCount === 0) {
+      this.lastMissReason = 'no_playable_url';
+      songloft.log.warn('[LxServerProvider] album queue: no playable url in first batch for ' + name);
+      return null;
+    }
+
+    songloft.log.info(
+      `[LxServerProvider] album queue "${best.album.name}" artist="${best.album.artistName}" ` +
+      `source=${best.album.source} songs=${bestTracks.length} take=${items.length} preResolved=${playableCount}`,
+    );
+    return {
+      albumName: best.album.name,
+      artistName: best.album.artistName,
+      source: String(best.album.source),
       total: bestTracks.length,
       items,
     };

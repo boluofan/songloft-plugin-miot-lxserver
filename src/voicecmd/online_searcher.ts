@@ -13,7 +13,7 @@ import type { ExternalSearchSource } from '../types';
 import type { PlaylistManager } from '../player/manager';
 import { LxServerProvider } from '../lxserver/provider';
 import type { LXMissReason } from '../lxserver/provider';
-import type { LXArtistQueue, LXChartQueue, LXQueueItem } from '../lxserver/provider';
+import type { LXAlbumQueue, LXArtistQueue, LXChartQueue, LXQueueItem } from '../lxserver/provider';
 import { PLUGIN_ENTRY_PATH, buildSongRef, buildToponeRef, isOwnSongRef, toponeDedupKey } from '../lxserver/ref';
 import type { ToponeSongRef } from '../lxserver/ref';
 import { createProviderCache } from '../lxserver/provider_cache';
@@ -626,6 +626,69 @@ export class OnlineSearcher {
 
     return {
       artistName: queue.chartName,
+      total: queue.total,
+      mode: importMode ? 'import' : 'push',
+      items,
+      peekUrl: resolver.peekUrl,
+      resolveUrl: resolver.resolveUrl,
+    };
+  }
+
+  /**
+   * 专辑在线歌曲：专辑名（+ 可选歌手名消歧）→ 整张专辑的曲目队列。
+   * 只用内置 lxserver（type=album / albumSongs，仅 tx/wy 支持），与歌手/榜单队列共用
+   * 同一套懒解析 + lookahead + TTL + push/import 两态。
+   * 专辑曲目数比歌手热门榜多，limit 放宽到 50。
+   */
+  async searchAlbumQueue(
+    albumName: string,
+    opts?: { artist?: string; limit?: number; preResolve?: number; importMode?: boolean },
+  ): Promise<OnlineArtistQueue | null> {
+    const name = (albumName || '').replace(/\s+/g, ' ').trim();
+    if (!name) return null;
+
+    const provider = await this.getLxProvider();
+    if (!provider || !provider.isConfigured()) return null;
+
+    const importMode = opts?.importMode === true;
+    const limit = Math.max(1, Math.min(50, opts?.limit ?? 30));
+    const preResolve = importMode ? 0 : Math.max(1, Math.min(limit, opts?.preResolve ?? 2));
+    let queue: LXAlbumQueue | null;
+    try {
+      queue = await provider.albumQueue(name, opts?.artist, limit, preResolve);
+    } catch (e) {
+      songloft.log.warn('[OnlineSearcher] lxserver album queue error: ' + String(e));
+      return null;
+    }
+    if (!queue || queue.items.length === 0) return null;
+
+    const resolver = await this.createQueueResolver(queue.items, importMode, preResolve);
+    if (!resolver) {
+      songloft.log.warn('[OnlineSearcher] lxserver album queue: no playable url after pre-resolve');
+      return null;
+    }
+
+    const items: OnlineSearchResult[] = queue.items.map((item) => ({
+      title: item.track.name,
+      artist: item.track.singer || queue.artistName,
+      album: item.track.album || queue.albumName,
+      duration: item.track.duration || undefined,
+      cover_url: item.track.cover || undefined,
+      dedup_key: `lxserver:${item.track.source}:${item.track.id}`,
+      plugin_entry_path: PLUGIN_ENTRY_PATH,
+      source_data: buildSongRef(item.track, item.playable?.type),
+      hit_source: 'lxserver',
+    }));
+
+    songloft.log.info(
+      `[OnlineSearcher] lxserver album queue "${queue.albumName}" artist="${queue.artistName}" ` +
+      `source=${queue.source} total=${queue.total} take=${items.length} ` +
+      `mode=${importMode ? 'import' : 'push'} preResolved=${resolver.preResolved}`,
+    );
+
+    // artistName 复用为「队列标签」，播放链路据此生成队列名（专辑名）
+    return {
+      artistName: queue.albumName,
       total: queue.total,
       mode: importMode ? 'import' : 'push',
       items,

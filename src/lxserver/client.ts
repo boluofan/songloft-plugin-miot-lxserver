@@ -11,6 +11,7 @@
 
 import {
   LxError,
+  type LXAlbum,
   type LXArtist,
   type LXAuthState,
   type LXLeaderboard,
@@ -314,6 +315,50 @@ export class LxServerClient {
     );
     const list = unwrapSearchList<Record<string, unknown>>(r, 'artistSongs');
     return list.map((item) => this.toTrack(item));
+  }
+
+  /**
+   * 专辑搜索：GET /api/music/search?type=album。仅 tx/wy 支持，其他源服务端会 500。
+   * 服务端 extendSearch.handleAlbumResult 已归一字段，这里再兜底一次兼容老版本/裸字段。
+   */
+  async searchAlbums(source: string, name: string, limit = 10): Promise<LXAlbum[]> {
+    const q = new URLSearchParams({ name, source, type: 'album', page: '1', limit: String(limit) });
+    const r = await this.reqJSON<unknown>(
+      `/api/music/search?${q.toString()}`,
+      { method: 'GET' },
+      this.cfg.searchTimeout * 1000,
+    );
+    const list = unwrapSearchList<Record<string, unknown>>(r, 'search/album');
+    return list
+      .map((item) => ({
+        id: String(item.id ?? item.mid ?? item.albumMID ?? ''),
+        name: String(item.name ?? item.albumName ?? ''),
+        cover: normalizeCover(String(item.picUrl ?? item.cover ?? item.img ?? '')),
+        artistName: String(item.artistName ?? item.singerName ?? item.artist ?? ''),
+        artistId: String(item.artistId ?? item.singerMID ?? ''),
+        size: Number(item.size ?? item.songNum ?? item.song_count ?? 0) || 0,
+        publishTime: String(item.publishTime ?? item.pubTime ?? ''),
+        source: String(item.source ?? source),
+      }))
+      .filter((album) => !!album.id && !!album.name);
+  }
+
+  /**
+   * 专辑歌曲：GET /api/music/albumSongs?id=&source=。仅 tx/wy 支持。
+   * 返回 {list:[songInfo...], name, artistName, ...}，歌曲与搜索同构，复用 toTrack。
+   * albumSongs 的曲目 raw 是平台 songInfo，直链解析 POST /api/music/url 需要它。
+   */
+  async albumSongs(source: string, id: string): Promise<LXTrack[]> {
+    const q = new URLSearchParams({ id, source });
+    const r = await this.reqJSON<unknown>(
+      `/api/music/albumSongs?${q.toString()}`,
+      { method: 'GET' },
+      this.cfg.urlTimeout * 1000,
+    );
+    const list = unwrapSearchList<Record<string, unknown>>(r, 'albumSongs');
+    return list
+      .map((item) => this.toTrack({ ...item, source: String(item.source ?? source) }))
+      .filter((track) => !!track.id);
   }
 
   /**

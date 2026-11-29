@@ -50,6 +50,8 @@ export function getDefaultVoiceCommands(): VoiceCommand[] {
   return [
     { type: 'play_playlist', keywords: ['播放歌单', '放歌单', '播放列表'], enabled: true },
     { type: 'play_artist', keywords: ['播放歌手'], enabled: true },
+    // 专辑口令：只支持内置 lxserver 的 tx/wy（服务端 type=album 能力），无本地曲库匹配。
+    { type: 'play_album', keywords: ['播放专辑', '放专辑', '听专辑'], enabled: true },
     // 榜单关键词 = 通用说法 + 平台全称前缀（如「播放QQ音乐热搜榜」），两者都走 play_chart。
     { type: 'play_chart', keywords: ['播放榜单', '播放热歌榜', '播放飙升榜', '播放新歌榜', '播放排行榜', '放榜单', '放榜', ...buildChartSpeechKeywords()], enabled: true },
     { type: 'play_song', keywords: ['播放歌曲', '放歌曲', '我想听'], enabled: true },

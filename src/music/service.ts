@@ -126,6 +126,7 @@ export interface CommandTestResult {
 const COMMAND_PRIORITY: Record<string, number> = {
   'play_artist': 1,
   'play_chart': 1,
+  'play_album': 1,
   'play_song': 1,
   'play_playlist': 2,
   'play_index': 2,
@@ -169,7 +170,7 @@ const FIXED_CONTROL_COMMAND_TYPES = new Set(['set_play_mode', 'favorite', 'next'
 // 白名单：语义唯一、要求即时响应的短指令，其余口令一律先走 AI 解析。
 const LOCAL_FIRST_COMMAND_TYPES = new Set(['next', 'previous', 'stop', 'resume', 'cancel_sleep_timer', 'query_sleep_timer']);
 const normalizeCommandText = (text: string): string => text.trim().replace(/^[，,。！!？?\s]+|[，,。！!？?\s]+$/g, '');
-const SEARCH_COMMAND_TYPES = new Set(['play_song', 'play_playlist', 'play_artist', 'play_chart']);
+const SEARCH_COMMAND_TYPES = new Set(['play_song', 'play_playlist', 'play_artist', 'play_chart', 'play_album']);
 const BUILTIN_STOP_KEYWORDS = ['暂停播放', '停止播放', '暂停音乐', '停一下', 'pause', 'stop', '暂停'];
 
 /** 只为有明确音乐请求线索的分析失败播报提示；未识别的普通请求仍交给小爱。 */
@@ -833,6 +834,16 @@ export class MusicCommandService {
     if (aiResult.action === 'play_artist') {
       return this.previewSearch('play_artist', aiResult.params?.artist || '');
     }
+    if (aiResult.action === 'play_album') {
+      const album = (aiResult.params?.name || '').trim();
+      const artist = (aiResult.params?.artist || '').trim();
+      if (!album) return { kind: 'song', found: false, detail: '（无专辑名）' };
+      return {
+        kind: 'song',
+        found: true,
+        detail: `专辑「${album}」${artist ? ` - ${artist}` : ''}（将从在线曲库加载）`,
+      };
+    }
     if (aiResult.action === 'play_playlist') {
       return this.previewSearch('play_playlist', aiResult.params?.playlist || '');
     }
@@ -1002,6 +1013,20 @@ export class MusicCommandService {
       case 'play_artist':
         playedSong = await this.executePlayArtist(result.argument, accountId, deviceId);
         break;
+      case 'play_album': {
+        // 本地规则只给得出专辑名：关键词本身可能就是「播放专辑」（无参数），
+        // 此时 argument 为空，交回原生处理，避免拿空名去打 lxserver。
+        const albumText = (result.argument || '')
+          .replace(/^(播放|放|听|来一张|来张)\s*/u, '')
+          .replace(/[《》「」]/g, '')
+          .trim();
+        if (!albumText) {
+          songloft.log.warn('[MusicCommandService] play_album: empty album name from local rule');
+          break;
+        }
+        playedSong = await this.executePlayAlbum(albumText, '', accountId, deviceId);
+        break;
+      }
       case 'play_chart': {
         // 关键词本身含榜名（如「播放热歌榜」）时 argument 为空，用 keyword 剥掉播放动词兜底。
         // 平台全称可能落在 keyword（如「播放QQ音乐热搜榜」）或 argument（如「播放榜单QQ音乐热歌榜」）里。
@@ -1086,6 +1111,16 @@ export class MusicCommandService {
           return null;
         }
         playedSong = await this.executePlayArtist(artist, accountId, deviceId);
+        break;
+      }
+      case 'play_album': {
+        const album = result.params.name || '';
+        const artist = result.params.artist || '';
+        if (!album) {
+          songloft.log.warn('[MusicCommandService] [AI] play_album: no album name');
+          return null;
+        }
+        playedSong = await this.executePlayAlbum(album, artist, accountId, deviceId);
         break;
       }
       case 'play_chart': {
@@ -1733,6 +1768,71 @@ export class MusicCommandService {
     }
 
     return this.playOnlineQueue(queue, `榜单: ${queue.artistName}`, cleanName, pm, started, 'chart');
+  }
+
+  /**
+   * 播放专辑：专辑名（+ 可选歌手名消歧）→ 整张专辑曲目队列。
+   * 只用内置 lxserver 的 tx/wy 专辑能力；本地曲库没有「专辑集合」概念，不做本地优先。
+   */
+  private async executePlayAlbum(
+    albumName: string,
+    artistName: string,
+    accountId: string,
+    deviceId: string,
+  ): Promise<PlayedSong | null> {
+    this.cancelPendingResume(accountId, deviceId);
+    const pm = await this.playlistManagerMap.getOrCreate(accountId, deviceId);
+    const cleanAlbum = albumName
+      .replace(/^的\s*/u, '')
+      .replace(/的?(专辑|大碟|唱片)\s*$/u, '')
+      .replace(/[《》「」]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const cleanArtist = artistName
+      .replace(/的\s*$/u, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleanAlbum) {
+      songloft.log.warn('[MusicCommandService] play_album: empty album name');
+      return null;
+    }
+
+    pm.prepareForNewPlayback();
+    try {
+      await this.minaService.stopPlay(accountId, deviceId);
+    } catch (e) {
+      songloft.log.warn('[MusicCommandService] Failed to interrupt broadcast: ' + String(e));
+    }
+
+    let noImport = true;
+    try {
+      const cfg = await this.configManager.getConfig();
+      noImport = cfg.external_search_no_import === true;
+    } catch (e) {
+      songloft.log.warn('[MusicCommandService] read external_search_no_import failed: ' + String(e));
+    }
+
+    const started = Date.now();
+    const ttsTask = this.minaService
+      .textToSpeech(accountId, deviceId, `正在加载专辑${cleanAlbum}`)
+      .catch((e) => { songloft.log.warn('[MusicCommandService] album queue TTS failed: ' + String(e)); });
+
+    const [queue] = await Promise.all([
+      this.onlineSearcher.searchAlbumQueue(
+        cleanAlbum,
+        noImport
+          ? { artist: cleanArtist, limit: 30, preResolve: 2 }
+          : { artist: cleanArtist, limit: 30, importMode: true },
+      ),
+      ttsTask,
+    ]);
+    if (!queue || queue.items.length === 0) {
+      songloft.log.warn(`[MusicCommandService] lxserver album queue empty for "${cleanAlbum}" (${Date.now() - started}ms)`);
+      await this.minaService.textToSpeech(accountId, deviceId, `没找到专辑${cleanAlbum}`);
+      return null;
+    }
+
+    return this.playOnlineQueue(queue, `专辑: ${queue.artistName}`, cleanAlbum, pm, started, 'album');
   }
 
   private normalizeSearchPriority(priority: unknown): SearchPriority {

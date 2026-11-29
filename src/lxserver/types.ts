@@ -107,6 +107,23 @@ export interface LXArtist {
   source: LXSource | string;
 }
 
+/**
+ * lxserver 专辑搜索条目（type=album，仅 tx/wy 支持）。
+ * 服务端 extendSearch.handleAlbumResult 已归一成这些字段；不同源字段有出入，客户端归一化时兜底。
+ * id 是取专辑歌曲 GET /api/music/albumSongs?id= 的必填参数。
+ */
+export interface LXAlbum {
+  id: string;
+  name: string;
+  cover: string;
+  artistName: string;
+  artistId: string;
+  /** 歌曲数（源字段 size/songNum/song_count） */
+  size: number;
+  publishTime: string;
+  source: LXSource | string;
+}
+
 /** 解析出的可播放直链 */
 export interface LXPlayableUrl {
   url: string;

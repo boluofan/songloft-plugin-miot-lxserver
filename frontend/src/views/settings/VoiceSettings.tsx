@@ -99,6 +99,7 @@ const pageState = {
     const commandLabels: Record<string, string> = {
       play_playlist: '播放歌单',
       play_artist: '播放歌手',
+      play_album: '播放专辑',
       play_song: '播放歌曲',
       play_index: '播放指定序号',
       set_play_mode: '播放模式',
@@ -114,6 +115,7 @@ const pageState = {
     const commandIcons: Record<string, string> = {
       play_playlist: 'queue_music',
       play_artist: 'artist',
+      play_album: 'album',
       play_song: 'music_note',
       play_index: 'format_list_numbered',
       set_play_mode: 'repeat',
