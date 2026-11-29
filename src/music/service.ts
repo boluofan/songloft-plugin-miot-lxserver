@@ -45,6 +45,9 @@ interface MessageOptions {
   current?: () => boolean;
   /** 聊天会接手未匹配消息时，由聊天链路反馈失败。 */
   suppressAnalysisFailureHint?: () => boolean;
+  /** 入口已算好的规则匹配结果，供下游复用，避免一条消息重复跑 matchCommand。
+   *  undefined 表示入口未预算（如测试 mock、直接调用），下游自行匹配。 */
+  ruleResult?: MatchResult | null;
 }
 
 interface CommandContext {
@@ -329,34 +332,15 @@ export class MusicCommandService {
     }
 
     // 控制与搜索命令共同匹配，避免控制词截走歌名/歌单名；胜出的控制仍先于 memory 和 AI 执行。
-    songloft.log.info(`[MusicCommandService] [Rule] Matching query="${query}"`);
-    const ruleResult = await this.matchRuleCommand(query);
-    if (options.current?.() === false) return false;
-    // 白名单制：只有整句精确命中白名单口令才本地优先，其余先走 AI；AI 未给出明确
-    // 结果时，只放行整句精确匹配的本地规则，避免「十分钟之后停止播放」被 stop 截走。
-    const aiFirst = await this.shouldPreferAI(query, ruleResult);
-    let aiFirstAttempted = false;
-    if (aiFirst) {
-      const aiConfig = await this.configManager.getAIConfig();
-      if (options.current?.() === false) return false;
-      aiFirstAttempted = true;
-    if (!aiFirstAttempted && this.aiAnalysisAvailable(aiConfig)) {
-      const aiResult = await this.aiAnalyzer.analyze(query, aiConfig, options.current, JSON.stringify([accountId, msg.device_id]));
-        if (options.current?.() === false) return false;
-        if (aiResult) {
-          this.noteAIHealth(true);
-          traceConversation(msg, `AI 优先分析：${aiResult.action}（${aiResult.confidence}）；参数：${JSON.stringify(aiResult.params)}`);
-          songloft.log.info(`[MusicCommandService] [AI-first] → action=${aiResult.action} confidence=${aiResult.confidence}`);
-          if (aiResult.confidence !== 'low' && aiResult.action !== 'unknown') {
-            await this.executeAIResult(aiResult, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content });
-            return true;
-          }
-        } else {
-          this.noteAIHealth(false);
-        }
-        songloft.log.info('[MusicCommandService] [AI-first] 未得到明确结果，跳过本地固定控制，交还原生');
-      }
+    // 入口 dispatcher 已经匹配过一次并透传结果时直接复用（undefined 表示未预算，自行匹配）。
+    const ruleResult = options.ruleResult !== undefined ? options.ruleResult : await this.matchRuleCommand(query);
+    if (ruleResult) {
+      songloft.log.info(`[MusicCommandService] [Rule] Matched: type=${ruleResult.command.type} keyword="${ruleResult.keyword}"`);
     }
+    if (options.current?.() === false) return false;
+    // AI 解析统一在下方唯一入口执行（固定控制 → 记忆 → AI → 本地规则兜底）。
+    // 早先此处有一段「AI-first」分支，条件恒假从未生效，已删除；不要在此重新
+    // 引入第二条 AI 调用链，否则一条消息会打两次模型、并把健康度计数算重。
     // AI 未给出明确结果时回退本地，但挡住泛化控制词的非整句命中：
     // 「我困了希望十分钟之后停止播放」里 stop 的「停止播放」不能生效；
     // 其余本地规则（定时、索引点歌等）照常兜底，不因 AI 不可用而丢失功能。
@@ -495,14 +479,14 @@ export class MusicCommandService {
     }
   }
 
-  async fixedControlType(query: string, includeDisabled = false): Promise<string | undefined> {
+  async fixedControlType(query: string, includeDisabled = false, ruleResult?: MatchResult | null): Promise<string | undefined> {
     if (!this.enabled && !includeDisabled) return undefined;
-    const result = await this.matchRuleCommand(query);
+    const result = ruleResult !== undefined ? ruleResult : await this.matchRuleCommand(query);
     return result && FIXED_CONTROL_COMMAND_TYPES.has(result.command.type) ? result.command.type : undefined;
   }
-  async hasFixedControl(query: string): Promise<boolean> {
+  async hasFixedControl(query: string, ruleResult?: MatchResult | null): Promise<boolean> {
     if (!this.enabled) return false;
-    const result = await this.matchRuleCommand(query);
+    const result = ruleResult !== undefined ? ruleResult : await this.matchRuleCommand(query);
     return !!result && FIXED_CONTROL_COMMAND_TYPES.has(result.command.type);
   }
 
@@ -873,8 +857,9 @@ export class MusicCommandService {
     };
   }
 
-  /** 真实语音与规则测试共用匹配；内置停止仅在所有已启用口令都未命中时兜底。 */
-  private async matchRuleCommand(query: string): Promise<MatchResult | null> {
+  /** 真实语音与规则测试共用匹配；内置停止仅在所有已启用口令都未命中时兜底。
+   *  公开给入口 dispatcher 复用：一次消息只跑一次匹配，结果通过 MessageOptions 透传。 */
+  async matchRuleCommand(query: string): Promise<MatchResult | null> {
     return await this.matchCommand(query) ?? this.matchBuiltinStopCommand(query);
   }
 

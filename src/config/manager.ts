@@ -150,6 +150,10 @@ export class ConfigManager {
   //   getConfig 每次返回浅合并的新对象，不暴露缓存引用。
   private accountsCache: Promise<AccountConfig[]> | null = null;
   private configCache: Promise<Partial<PluginConfig>> | null = null;
+  // 语音口令与 AI 配置：每条语音消息都会读，但极少写。缓存 in-flight Promise
+  // 防并发惊群；save 方法写穿透塞回新值，写后读即新值（与 configCache 同一约定）。
+  private voiceCommandsCache: Promise<VoiceCommand[]> | null = null;
+  private aiConfigCache: Promise<AIConfig> | null = null;
   // 歌单进度表：每次切歌都要读改写，不缓存就是每首歌一次多余的 storage.get。
   // 与上面两个 key 同一套约定（缓存 in-flight Promise + 写穿透）。
   private playlistProgressCache: Promise<PlaylistProgressStore> | null = null;
@@ -691,7 +695,10 @@ export class ConfigManager {
 
   /** 获取语音口令配置，存储为空时回退到默认口令 */
   async getVoiceCommands(): Promise<VoiceCommand[]> {
-    const stored = await this.load<VoiceCommand[]>(STORAGE_KEY_VOICE_COMMANDS, []);
+    if (this.voiceCommandsCache === null) {
+      this.voiceCommandsCache = this.load<VoiceCommand[]>(STORAGE_KEY_VOICE_COMMANDS, []);
+    }
+    const stored = await this.voiceCommandsCache;
     // 音量由音响端原生处理，插件不再识别音量口令。老配置里保存的条目在这里过滤，
     // 不写回存储，用户下次保存设置时才落盘。
     const commands = stored.filter(command => command.type !== 'set_volume');
@@ -711,18 +718,23 @@ export class ConfigManager {
   /** 保存语音口令配置 */
   async saveVoiceCommands(commands: VoiceCommand[]): Promise<void> {
     await this.save(STORAGE_KEY_VOICE_COMMANDS, commands);
+    this.voiceCommandsCache = Promise.resolve(commands);
   }
 
   // ===== AI 配置 =====
 
   /** 获取 AI 配置 */
   async getAIConfig(): Promise<AIConfig> {
-    return this.load<AIConfig>(STORAGE_KEY_AI_CONFIG, defaultAIConfig());
+    if (this.aiConfigCache === null) {
+      this.aiConfigCache = this.load<AIConfig>(STORAGE_KEY_AI_CONFIG, defaultAIConfig());
+    }
+    return this.aiConfigCache;
   }
 
   /** 保存 AI 配置 */
   async saveAIConfig(config: AIConfig): Promise<void> {
     await this.save(STORAGE_KEY_AI_CONFIG, config);
+    this.aiConfigCache = Promise.resolve(config);
   }
 
   // ===== 定时任务 =====

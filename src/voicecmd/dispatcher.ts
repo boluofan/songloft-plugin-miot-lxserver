@@ -67,14 +67,17 @@ export class VoiceDispatcher {
     if (!current())
       return;
     // 延时/条件控制与歌手多义表达先交给 AI，避免入口处被泛化控制词短路成立即执行。
-    if (!await this.music.shouldPreferAI?.(text)) {
-      const fixed = await this.music.fixedControlType?.(text, config.enabled && ['queued', 'preparing', 'generating', 'speaking', 'resuming'].includes(active.phase));
-      if (fixed || await this.music.hasFixedControl(text)) {
+    // 一次消息只匹配一次规则：结果透传给三个判定与 handleMessage，避免各判一遍。
+    // 可选链兜底测试里的简化 music mock（无 matchRuleCommand 时结果为 undefined，下游自行匹配）。
+    const ruleResult = await this.music.matchRuleCommand?.(text);
+    if (!await this.music.shouldPreferAI?.(text, ruleResult)) {
+      const fixed = await this.music.fixedControlType?.(text, config.enabled && ['queued', 'preparing', 'generating', 'speaking', 'resuming'].includes(active.phase), ruleResult);
+      if (fixed || await this.music.hasFixedControl(text, ruleResult)) {
         traceConversation(message, `固定控制：${fixed || '规则匹配'}`);
         if (!current())
           return;
         await this.chat.cancel(account, device, true, false);
-        await this.music.handleMessage(message, { deferResume: true, current });
+        await this.music.handleMessage(message, { deferResume: true, current, ruleResult });
         return;
       }
     }
@@ -108,7 +111,7 @@ export class VoiceDispatcher {
       if (!current())
         return;
       const canChatFallback = () => config.enabled && (config.fallback_enabled || config.followup_enabled && config.followup_seconds > 0 && active.followup_until > Date.now());
-      const handled = await this.music.handleMessage(message, { deferResume: true, current, suppressAnalysisFailureHint: canChatFallback });
+      const handled = await this.music.handleMessage(message, { deferResume: true, current, suppressAnalysisFailureHint: canChatFallback, ruleResult });
       if (!current() || handled)
         return;
       if (canChatFallback()) {
