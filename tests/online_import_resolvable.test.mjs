@@ -43,7 +43,7 @@ const jsonResp = (data, status = 200) => ({
   text: async () => (typeof data === 'string' ? data : JSON.stringify(data)),
 });
 
-function fixture(t, { lx = lxConfig(), noImport = false, imported = { id: 9 }, emptyImport = false } = {}) {
+function fixture(t, { lx = lxConfig(), noImport = false, imported = { id: 9 }, emptyImport = false, directUrl = 'https://audio.test/q.mp3' } = {}) {
   const previous = globalThis.songloft;
   globalThis.songloft = {
     log: { info() {}, warn() {}, error() {} },
@@ -100,7 +100,7 @@ function fixture(t, { lx = lxConfig(), noImport = false, imported = { id: 9 }, e
       return jsonResp(Array.from({ length: 5 }, (_, i) => lxSong({ name: `歌${i + 1}`, songmid: String(1000 + i) })));
     }
     if (url.includes('/api/music/url')) {
-      return jsonResp({ url: 'https://audio.test/q.mp3', type: '320k' });
+      return jsonResp({ url: directUrl, type: '320k' });
     }
     return jsonResp([]);
   });
@@ -166,6 +166,56 @@ test('直链不入库模式：不写曲库，直接把原始直链推给音箱',
 
   assert.equal(requests.filter(r => r.url.includes('/songs/remote')).length, 0, '不入库');
   assert.deepEqual(mina.pushed, ['https://audio.test/q.mp3']);
+});
+
+test('直链不入库：带签名参数的可播 mp3 走服务端纯转发代理，不直推', async t => {
+  const signed = 'https://aqqmusic.tc.qq.com/r/music.mp3?vkey=ABC123&guid=114514&uin=12345';
+  const { searcher } = fixture(t, { noImport: true, directUrl: signed });
+  const song = await searcher.search('晴天', { title: '晴天', artist: '周杰伦' });
+  assert.ok(song);
+
+  const mina = fakeMina();
+  const ok = await searcher.playSearchResult(song, 'acc', 'dev', mina);
+  assert.equal(ok, true);
+
+  assert.equal(mina.pushed.length, 1);
+  const pushed = mina.pushed[0];
+  assert.match(pushed, /^http:\/\/192\.168\.1\.10:58091\/api\/v1\/proxy\?/, '走纯转发代理 /proxy');
+  assert.ok(!pushed.includes('/proxy/transcode'), '可播 mp3 不该走转码');
+  const parsed = new URL(pushed);
+  assert.equal([...parsed.searchParams.keys()][0], 'access_token', 'access_token 必须首个参数（固件 &→空格 兼容）');
+  assert.equal(parsed.searchParams.get('access_token'), 'plugin-token');
+  assert.equal(parsed.searchParams.get('url'), signed, '原签名链作为 url 参数完整保留');
+});
+
+test('直链不入库：无签名参数的裸 mp3 仍原样直推（不一刀切）', async t => {
+  const plain = 'https://cdn.example.com/path/song.mp3?from=search&id=123';
+  const { searcher } = fixture(t, { noImport: true, directUrl: plain });
+  const song = await searcher.search('晴天', { title: '晴天', artist: '周杰伦' });
+  assert.ok(song);
+
+  const mina = fakeMina();
+  const ok = await searcher.playSearchResult(song, 'acc', 'dev', mina);
+  assert.equal(ok, true);
+  assert.deepEqual(mina.pushed, [plain], '无签名参数 → 原样直推，不绕服务端');
+});
+
+test('直链不入库：不可播格式仍走转码代理（保留原行为）', async t => {
+  const webm = 'https://audio.test/q.webm';
+  const { searcher } = fixture(t, { noImport: true, directUrl: webm });
+  const song = await searcher.search('晴天', { title: '晴天', artist: '周杰伦' });
+  assert.ok(song);
+
+  const mina = fakeMina();
+  const ok = await searcher.playSearchResult(song, 'acc', 'dev', mina);
+  assert.equal(ok, true);
+
+  assert.equal(mina.pushed.length, 1);
+  const pushed = mina.pushed[0];
+  assert.match(pushed, /\/api\/v1\/proxy\/transcode\?/, '不可播格式走转码');
+  const parsed = new URL(pushed);
+  assert.equal(parsed.searchParams.get('format'), 'mp3');
+  assert.equal(parsed.searchParams.get('url'), webm);
 });
 
 test('歌手队列入库模式：整队带引用返回，完全不解析直链', async t => {
