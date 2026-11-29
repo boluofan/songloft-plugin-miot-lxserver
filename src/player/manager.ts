@@ -8,7 +8,7 @@ import { ConfigManager, playlistProgressScope, progressGroupScope } from '../con
 import { MinaService } from '../service/service';
 import { URLBuilder, playbackOptionsOf, playbackOptionsFromConfig } from './url_builder';
 import { hasLostDeviceMedia, isDeviceIdle, isDeviceStatusKnown } from '../playback/device_state';
-import { getHostBaseUrl, callHostAPI } from '../utils/http';
+import { getHostBaseUrl, callHostAPI, httpFetch } from '../utils/http';
 import { isDebugLog } from '../utils/debug';
 import { ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from './library_playlist';
 import type { PlayState, PlayMode, PlayerStatus, DeviceTargetRef, DeviceGroup } from '../types';
@@ -238,7 +238,15 @@ const LANDING_FAILURE_CIRCUIT_BREAK = 3;
 /** 临时失败只跳过五分钟，网络或音源恢复后允许重新尝试（songloft-org/songloft#494）。 */
 export const UNPLAYABLE_SONG_TTL_MS = 5 * 60 * 1000;
 
-type SongFailureReason = 'prefetch' | 'landing' | 'early-stop';
+/**
+ * 在线歌单「下一首预检」：切到下一首前先解析直链 + HEAD 探活，明确不可播就提前标记跳过，
+ * 不必等到播到那首才发现。探活只信明确的 HTTP 错误（404/410/≥500），超时/外链不误判。
+ * 用短超时避免拖慢切歌——预检是后台预热的一部分，失败仍有正常起播链路兜底。
+ */
+const PRECHECK_PROBE_TIMEOUT_MS = 2500;
+const PRECHECK_URL_TIMEOUT_MS = 4000;
+
+type SongFailureReason = 'prefetch' | 'landing' | 'early-stop' | 'precheck';
 
 /**
  * 「外部停止 + 位置极早」→ 起播失败等价情形（#466）。
@@ -475,6 +483,10 @@ export class PlaylistManager {
   // 按曲目登记的懒解析 URL：追加进临时队列的在线歌曲临播前才取直链（签名链接有 TTL）。
   // 与 songUrlResolver 并存，优先命中这里的逐曲解析器；用于续播补歌这种「队列里后来才加进来」的曲目。
   private songUrlResolverMap = new Map<Song, () => Promise<string>>();
+  // 在线歌单「下一首预检」判定为不可播的曲目（按对象引用，id=0 的临时在线歌也能记）。
+  // 带 TTL：音源/网络恢复后允许重试，避免一次抖动永久拉黑整首歌。
+  private precheckFailedSongs = new WeakMap<Song, number>(); // Song -> expiresAt(ms)
+  private precheckInFlight = new WeakSet<Song>(); // 同一首不并发预检
   // 单曲播过半仍未被切走时，补同歌手在线歌曲的钩子。由 service 注入（manager 不依赖 OnlineSearcher）。
   // 只补「只有一首的临时队列」，避免与开播即组队的本地同歌手队列重复；补进来的曲目同样
   // 走 songUrlResolver 懒解析，故这些曲目的 url 也必须留空。
@@ -2447,6 +2459,68 @@ export class PlaylistManager {
     return -1;
   }
 
+  /** 预检失败标记是否仍在有效期内。 */
+  private isSongPrecheckFailed(song: Song): boolean {
+    const expiresAt = this.precheckFailedSongs.get(song);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      this.precheckFailedSongs.delete(song);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 在线歌单「下一首」可播放性预检（fire-and-forget）：解析直链 + HEAD 探活，
+   * 明确不可播就提前标记，切歌时由 getNextPlayableIndex 跳过，不必等播到才发现。
+   *
+   * 只处理 url 留空、靠懒解析取直链的在线曲目（歌手/榜单/续播补歌等）。
+   * 判据刻意收窄：解析返回空、或探活得到明确 HTTP 错误（404/410/≥500）才判定不可播；
+   * 超时、绝对外链、无法下结论的情况一律不标记，保留正常起播链路兜底，避免误跳过好歌。
+   */
+  private precheckOnlineSong(song: Song, nextIdx: number): void {
+    if (this.precheckInFlight.has(song) || this.isSongPrecheckFailed(song)) return;
+    const perSong = this.songUrlResolverMap.get(song);
+    const globalResolver = this.songUrlResolver;
+    if (!perSong && !globalResolver) return; // 没有解析器就无法预检，交给正常起播
+    const resolveUrl = (): Promise<string> => perSong ? perSong() : globalResolver!(song);
+    this.precheckInFlight.add(song);
+
+    void (async () => {
+      // 超时保护：解析 + 探活整体不能拖住队列；用 Promise.race 而非真取消（QuickJS fetch 无 abort 统一支持）。
+      const work = (async (): Promise<void> => {
+        let url = '';
+        try {
+          url = await resolveUrl();
+        } catch (e) {
+          songloft.log.warn(`[PlaylistManager] Precheck resolve failed index=${nextIdx} title=${song.title}: ${String(e)}`);
+        }
+        // 解析失败/空链：音源拿不到这首歌，明确不可播。
+        if (!url) {
+          this.precheckFailedSongs.set(song, Date.now() + UNPLAYABLE_SONG_TTL_MS);
+          songloft.log.warn(`[PlaylistManager] Precheck marked unplayable (no url) index=${nextIdx} title=${song.title}`);
+          return;
+        }
+        // 只探活「宿主代理地址」（相对路径，或 server_host 绝对地址下的 /api/v1/proxy*）。
+        // 第三方 CDN 裸链由设备直连，宿主探活路径不代表设备可达，不据此判定（与 probeCurrentStreamPlayable 一致）。
+        const isHostProxy = !url.startsWith('http://') && !url.startsWith('https://')
+          || /^https?:\/\//.test(url) && /\/api\/v1\/proxy(?:\/transcode)?[?/]/.test(url);
+        if (!isHostProxy) return;
+        // HEAD 探活，只信明确错误；代理 URL 自带 access_token 查询参数，无需额外鉴权头。
+        const resp = await httpFetch(url, { method: 'HEAD' });
+        if (!resp.ok) {
+          const status = resp.status;
+          if (status === 404 || status === 410 || status >= 500) {
+            this.precheckFailedSongs.set(song, Date.now() + UNPLAYABLE_SONG_TTL_MS);
+            songloft.log.warn(`[PlaylistManager] Precheck marked unplayable (HTTP ${status}) index=${nextIdx} title=${song.title}`);
+          }
+        }
+      })();
+      const timeout = new Promise<void>(resolve => setTimeout(resolve, PRECHECK_URL_TIMEOUT_MS + PRECHECK_PROBE_TIMEOUT_MS));
+      await Promise.race([work.catch(e => songloft.log.warn(`[PlaylistManager] Precheck probe error index=${nextIdx}: ${String(e)}`)), timeout]);
+    })().finally(() => this.precheckInFlight.delete(song));
+  }
+
   /**
    * 预缓存下一首歌曲（fire-and-forget）
    * 调用后端 ?prefetch=1 端点触发异步缓存+转码，减少切歌时的冷启动延迟。
@@ -2454,6 +2528,7 @@ export class PlaylistManager {
    * （buildSongURL 的 &format=mp3）命中同一缓存键；否则预热的是源格式、播放要 mp3，
    * 切歌时 mp3 转码仍冷启动，预热白做。
    *
+   * 在线曲目（url 留空、靠懒解析）走 precheckOnlineSong：解析直链 + HEAD 探活，提前发现不可播。
    * 走 reserveNextIndex() 而非 getNextIndex()：随机模式下后者每次调用结果都不同，
    * 预热的会是另一首歌（songloft-org/songloft-plugin-miot#61）。
    */
@@ -2462,7 +2537,12 @@ export class PlaylistManager {
     if (nextIdx < 0 || nextIdx === this.currentIndex) return;
 
     const nextSong = this.songs[nextIdx];
-    if (!nextSong || !nextSong.url || this.isSongUnplayable(nextSong.id)) return;
+    if (!nextSong || this.isSongUnplayable(nextSong.id)) return;
+    // 在线曲目：直链留空、临播前才解析，走「解析+探活」预检。
+    if (!nextSong.url) {
+      this.precheckOnlineSong(nextSong, nextIdx);
+      return;
+    }
     // 绝对外链（未经后端代理的远程直链）不走后端 ?prefetch=1 端点，跳过。
     if (nextSong.url.startsWith('http://') || nextSong.url.startsWith('https://')) return;
 
@@ -2592,7 +2672,8 @@ export class PlaylistManager {
     const failedKey = failedSong && this.songFailureKey(failedSong);
     const isPlayable = (index: number) => {
       const song = this.songs[index];
-      return this.songFailureKey(song) !== failedKey && !this.isSongUnplayable(song.id);
+      // 在线曲目预检判定不可播的，切歌时直接跳过（id=0 的临时歌靠对象引用标记）。
+      return this.songFailureKey(song) !== failedKey && !this.isSongUnplayable(song.id) && !this.isSongPrecheckFailed(song);
     };
 
     const first = afterFailure && this.playMode === 'single'

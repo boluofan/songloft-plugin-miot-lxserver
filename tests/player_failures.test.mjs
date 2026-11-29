@@ -65,6 +65,7 @@ function loadSource(path, dependencies) {
 const http = {
   getHostBaseUrl: () => 'http://speaker.test',
   callHostAPI: async () => ({}),
+  httpFetch: async () => ({ ok: true, status: 200, text: () => '' }),
 };
 const urls = loadSource('../src/player/url_builder.ts', { '../utils/http': http });
 const deviceState = loadSource('../src/playback/device_state.ts', {});
@@ -4525,6 +4526,98 @@ test('artist continuation: appended song resolves its url lazily at play time', 
     await flush();
     assert.equal(manager.getSongs()[1].url, 'https://audio.example/lazy.mp3');
     assert.ok(pushes.some(u => u.includes('lazy.mp3')));
+    manager.cleanup();
+  });
+});
+
+test('online song precheck: no-url resolve marks unplayable and getNextPlayableIndex skips it', async () => {
+  await withClock(async () => {
+    const { manager } = player({ mode: 'order' });
+    const online = { ...songs[0], id: 0, title: '在线甲', type: 'remote', url: '' };
+    const online2 = { ...songs[1], id: 0, title: '在线乙', type: 'remote', url: '' };
+    await manager.playWithSongs([online, online2], 0, 'order', '测试队列');
+    manager.registerSongUrlResolver(online, async () => ''); // 音源拿不到直链
+    manager.registerSongUrlResolver(online2, async () => '/api/v1/proxy?url=x');
+
+    manager.precheckOnlineSong(online, 0);
+    await flush();
+    assert.equal(manager.isSongPrecheckFailed(online), true, 'no url should mark unplayable');
+    assert.equal(manager.precheckFailedSongs.has(online2), false, 'untested song stays clean');
+    manager.cleanup();
+  });
+});
+
+test('online song precheck: HEAD 5xx on host proxy marks unplayable; 200 does not', async () => {
+  await withClock(async () => {
+    const originalFetch = http.httpFetch;
+    http.httpFetch = async () => ({ ok: false, status: 503, text: () => '' });
+    try {
+      const { manager } = player({ mode: 'order' });
+      const bad = { ...songs[0], id: 0, title: '坏歌', type: 'remote', url: '' };
+      await manager.playWithSongs([bad], 0, 'order', '测试队列');
+      manager.registerSongUrlResolver(bad, async () => 'http://host.test/api/v1/proxy?url=abc&access_token=t');
+      manager.precheckOnlineSong(bad, 0);
+      await flush();
+      assert.equal(manager.isSongPrecheckFailed(bad), true, 'proxy HTTP 503 should mark unplayable');
+      manager.cleanup();
+    } finally {
+      http.httpFetch = originalFetch;
+    }
+  });
+});
+
+test('online song precheck: healthy host proxy is not marked', async () => {
+  await withClock(async () => {
+    const originalFetch = http.httpFetch;
+    http.httpFetch = async () => ({ ok: true, status: 200, text: () => '' });
+    try {
+      const { manager } = player({ mode: 'order' });
+      const good = { ...songs[0], id: 0, title: '好歌', type: 'remote', url: '' };
+      await manager.playWithSongs([good], 0, 'order', '测试队列');
+      manager.registerSongUrlResolver(good, async () => '/api/v1/proxy?url=abc&access_token=t');
+      manager.precheckOnlineSong(good, 0);
+      await flush();
+      assert.equal(manager.isSongPrecheckFailed(good), false, '200 should not mark unplayable');
+      manager.cleanup();
+    } finally {
+      http.httpFetch = originalFetch;
+    }
+  });
+});
+
+test('online song precheck: third-party bare CDN url is not probed', async () => {
+  await withClock(async () => {
+    let probed = 0;
+    const originalFetch = http.httpFetch;
+    http.httpFetch = async () => { probed++; return { ok: false, status: 500, text: () => '' }; };
+    try {
+      const { manager } = player({ mode: 'order' });
+      const cdn = { ...songs[0], id: 0, title: '直链歌', type: 'remote', url: '' };
+      await manager.playWithSongs([cdn], 0, 'order', '测试队列');
+      manager.registerSongUrlResolver(cdn, async () => 'https://cdn.example.com/song.mp3');
+      manager.precheckOnlineSong(cdn, 0);
+      await flush();
+      assert.equal(probed, 0, 'bare CDN url must not be probed from host');
+      assert.equal(manager.isSongPrecheckFailed(cdn), false, 'bare CDN url not marked');
+      manager.cleanup();
+    } finally {
+      http.httpFetch = originalFetch;
+    }
+  });
+});
+
+test('online song precheck: marked song is skipped by getNextPlayableIndex', async () => {
+  await withClock(async () => {
+    const { manager } = player({ mode: 'order' });
+    const a = { ...songs[0], id: 0, title: '甲', type: 'remote', url: '' };
+    const b = { ...songs[1], id: 0, title: '乙', type: 'remote', url: '' };
+    const c = { ...songs[2], id: 0, title: '丙', type: 'remote', url: '' };
+    await manager.playWithSongs([a, b, c], 0, 'order', '测试队列');
+    // 标记第 1 首（乙）不可播；当前是第 0 首（甲）
+    manager.precheckFailedSongs.set(b, Date.now() + 300000);
+    manager.currentIndex = 0;
+    const next = manager.getNextPlayableIndex(false);
+    assert.equal(next, 2, 'should skip precheck-failed song and pick next playable');
     manager.cleanup();
   });
 });

@@ -28,6 +28,7 @@ function loadSource(path, dependencies) {
 const http = {
   getHostBaseUrl: () => 'http://speaker.test',
   callHostAPI: async () => ({}),
+  httpFetch: async () => ({ ok: true, status: 200, text: () => '' }),
 };
 const debug = { isDebugLog: () => false };
 const { URLBuilder, playbackOptionsOf } = loadSource('../src/player/url_builder.ts', { '../utils/http': http });
@@ -75,24 +76,30 @@ test('未解析直链的队列曲目：临播前才解析，已解析的不重�
     const pushes = [];
     const manager = makeManager(pushes);
     const resolved = [];
+    // 模拟真实 createQueueResolver 的 TTL 缓存：同一首只解析一次。
+    const cache = new Map();
     manager.setSongUrlResolver(async (song) => {
+      if (cache.has(song.title)) return cache.get(song.title);
       resolved.push(song.title);
-      return `https://audio.example/${song.title}.mp3`;
+      const url = `https://audio.example/${song.title}.mp3`;
+      cache.set(song.title, url);
+      return url;
     });
 
     try {
       // A 已有直链（首批解析），B 待解析，C 已有直链
       const queue = [remoteSong('A', 'https://audio.example/a.mp3'), remoteSong('B', ''), remoteSong('C', 'https://audio.example/c.mp3')];
       assert.equal(await manager.playWithSongs(queue, 0, 'order', '歌手: X', '', undefined, false), true);
-      assert.deepEqual(resolved, [], '首曲已有直链，不该触发解析');
+      // 首曲 A 已有直链不解析；但「下一首预检」会提前解析 B（缓存命中，临播不重复）。
+      assert.deepEqual(resolved, ['B'], '只解析下一首用于预检，不解析 A/C');
       assert.equal(pushes[0], 'https://audio.example/a.mp3');
 
       assert.equal(await manager.next(), true);
-      assert.deepEqual(resolved, ['B'], '只解析即将播放的那一首');
+      assert.deepEqual(resolved, ['B'], 'B 已在预检时解析并缓存，临播不重复');
       assert.equal(pushes.at(-1), 'https://audio.example/B.mp3');
 
       assert.equal(await manager.next(), true);
-      assert.deepEqual(resolved, ['B'], '解析结果写回队列，不会重复解析');
+      assert.deepEqual(resolved, ['B'], 'C 已有直链，不触发解析');
       assert.equal(pushes.at(-1), 'https://audio.example/c.mp3');
     } finally {
       manager.setSongUrlResolver(null);
