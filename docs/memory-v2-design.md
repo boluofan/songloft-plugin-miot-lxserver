@@ -15,9 +15,9 @@ The real voice path is:
 3. Voice Memory configuration read inside a fallback boundary.
 4. V1 `normalizedQuery` exact lookup.
 5. V2 local entity resolution.
-6. Existing song or playlist rule matching.
-7. AI fallback only when no search rule matched.
-8. Existing smart-resume behavior when nothing handled the query.
+6. AI command parsing (only when enabled and not in cooldown).
+7. Local song or playlist rule matching, as the fallback when AI is low-confidence, returns unknown or fails.
+8. AI chat / voice resume when nothing handled the query.
 
 Any configuration, storage, normalization, index, resolver, or memory-playback failure returns to the existing rule and AI path. Fixed controls always run before V1 and V2 memory.
 

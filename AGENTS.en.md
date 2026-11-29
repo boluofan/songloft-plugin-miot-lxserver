@@ -1,10 +1,10 @@
 # AGENTS.md
 
-This is the development entry point for `songloft-org/songloft-plugin-miot`, covering speaker-plugin implementation conventions, device compatibility, and historical regressions. See [AGENTS.md](AGENTS.md) for Chinese.
+This is the development entry point for `boluofan/songloft-plugin-miot-lxserver` (a personal customized build of the upstream `songloft-org/songloft-plugin-miot`), covering speaker-plugin implementation conventions, device compatibility, and historical regressions. See [AGENTS.md](AGENTS.md) for Chinese.
 
 ## Repository boundaries and entry points
 
-- This is a separate Git repository, located at `plugins/src/songloft-plugin-miot/` in the parent workspace. Commit to this repository's `main`.
+- This is a separate Git repository at `C:/dev/boluofan/songloft-plugins/songloft-plugin-miot-plus`, remote `boluofan/songloft-plugin-miot-lxserver`. **Develop and commit on the `lxserver` branch.** `main` is an upstream mirror used only for syncing and does not take feature commits.
 - Maintain plugin business and troubleshooting knowledge here. Shared host capabilities, the Go backend, and cross-repository conventions belong in the [parent AGENTS.md](https://github.com/songloft-org/songloft/blob/main/AGENTS.en.md).
 - `src/player/manager.ts` owns playback state, automatic transitions, and grouped targets; `src/handlers/playlist.ts` merges HTTP/WS status; `src/playback/voice_resume.ts` restores playback after voice interruptions; `src/mina/client.ts` handles cloud device requests, shared samples, and backoff.
 - `frontend/` is a ReactLynx + TypeScript interface. `plugin.json` defines the manifest; the final `dist/miot.jsplugin.zip` includes QuickJS bytecode. Since toolchain 2.22.0, `static/index.html` with the bundle content version is generated automatically; the icon and Material Icons license copy in `static/` are tracked static files.

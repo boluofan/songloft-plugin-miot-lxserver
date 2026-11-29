@@ -1,10 +1,10 @@
 # AGENTS.md
 
-本文件是 `songloft-org/songloft-plugin-miot` 的开发入口，记录智能音箱插件的实现约定、设备兼容与历史回归经验。英文版见 [AGENTS.en.md](AGENTS.en.md)。
+本文件是 `boluofan/songloft-plugin-miot-lxserver`（上游 `songloft-org/songloft-plugin-miot` 的个人定制版）的开发入口，记录智能音箱插件的实现约定、设备兼容与历史回归经验。英文版见 [AGENTS.en.md](AGENTS.en.md)。
 
 ## 仓库边界与入口
 
-- 本仓库是独立 Git 仓库，在父仓库工作区位于 `plugins/src/songloft-plugin-miot/`；提交到本仓库的 `main`。
+- 本仓库是独立 Git 仓库，位于 `C:/dev/boluofan/songloft-plugins/songloft-plugin-miot-plus`，远端 `boluofan/songloft-plugin-miot-lxserver`。**开发与提交在 `lxserver` 分支**；`main` 仅作为上游镜像用于同步，不接收业务提交。
 - 插件业务与排障经验维护在本文件；公共宿主、Go 后端和跨仓库通用约定见 [父仓库 AGENTS.md](https://github.com/songloft-org/songloft/blob/main/AGENTS.md)。
 - `src/player/manager.ts` 管理播放状态、自动切歌与分组目标；`src/handlers/playlist.ts` 融合 HTTP/WS 状态；`src/playback/voice_resume.ts` 负责语音打断后的恢复；`src/mina/client.ts` 管理设备云端请求、共享采样与退避。
 - `frontend/` 为 ReactLynx + TypeScript 界面；`plugin.json` 定义插件清单，最终产物为 `dist/miot.jsplugin.zip`，包含 QuickJS 字节码。工具链 2.22.0 起自动生成带 bundle 内容版本的 `static/index.html`，`static/` 中的 icon 与 Material Icons 许可证副本为入库静态文件。

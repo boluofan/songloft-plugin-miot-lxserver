@@ -1,5 +1,7 @@
 # Development Environment Baseline
 
+> **Historical baseline — for traceability only.** This records the environment used during the original Voice Memory development (macOS Apple Silicon, an old feature branch). It is not the current development environment; see [AGENTS.md](../AGENTS.md) for the current Node version and the `lxserver` branch workflow.
+
 ## Project
 
 Songloft MIoT Plugin Smart Memory Development

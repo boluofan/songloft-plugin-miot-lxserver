@@ -346,7 +346,7 @@ export class LxServerProvider {
    *
    * 只解析前 `preResolve` 首的直链：artistSongs 本身 1.7~2s，再逐首串行解析 /api/music/url
    * 会把首播推迟到数秒。其余曲目保持「未解析」交给播放链路临播前按需补
-   * （见 OnlineSearcher.searchArtistQueue 的 resolveUrl / 播放器懒解析钩子）。
+   * （见 LxQueueSearcher.searchArtistQueue 的 resolveUrl / 播放器懒解析钩子）。
    *
    * 未命中时把原因写进 lastMissReason，设置页/日志可据此区分「源不支持」「没有这个歌手」
    * 「找到了但解析不出直链」。

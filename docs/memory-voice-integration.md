@@ -12,8 +12,9 @@ The voice runtime order is now:
 
 1. Fixed control command matching
 2. Smart memory lookup
-3. Existing song or playlist rule matching
-4. AI fallback
+3. AI command parsing (only when enabled and not in cooldown)
+4. Local song or playlist rule matching, as the fallback when AI is low-confidence, returns unknown or fails
+5. AI chat / voice resume fallback
 
 Fixed control commands are:
 

@@ -1,6 +1,8 @@
 # songloft-plugin-miot-plus
 
-**A personal customized build based on the [upstream songloft-plugin-miot](https://github.com/songloft-org/songloft-plugin-miot)**: it ships with a native built-in lxserver online search source, plus customizations for voice commands (song / artist / album / chart), artist matching, reference-based imports, user playlist sync and releases.
+**A personal customized build based on the [upstream songloft-plugin-miot](https://github.com/songloft-org/songloft-plugin-miot)**: it ships with a built-in **API adapter** for the lxserver online search service, plus customizations for voice commands (song / artist / album / chart), artist matching, reference-based imports, user playlist sync and releases.
+
+> **What "built-in" means**: this plugin bundles an **API adapter that talks to an lxserver service** — it contains **no music source and no music catalogue of its own**. Sources such as kw / kg / tx / wy / mg are provided by the **lxserver service you deploy yourself**; the plugin only calls its search / URL endpoints over a built-in protocol. Without a reachable lxserver service, the built-in online search is unavailable (singles can still fall back to external topone sources).
 
 Common capabilities — device groups, scheduled tasks, voice/AI chat, advanced voice handoff, the Lynx frontend — are identical to upstream and are not repeated here; see the [upstream README](https://github.com/songloft-org/songloft-plugin-miot#readme). [中文](README.md).
 
@@ -10,10 +12,10 @@ Common capabilities — device groups, scheduled tasks, voice/AI chat, advanced 
 
 | Capability | Upstream | This build |
 | --- | --- | --- |
-| Online search | user-configured external topone sources only | **native built-in lxserver**: search and URL resolution run in-process, no relay plugin needed; external topone sources remain as fallback |
-| Sources | — | built-in kw / kg / tx / wy / mg, individually toggleable and orderable by search priority |
+| Online search | user-configured external topone sources only | **built-in lxserver API adapter** (service deployed by the user, no sources bundled in the plugin): search and URL resolution requests are issued in-process, no relay plugin needed; external topone sources remain as fallback |
+| Sources | — | kw / kg / tx / wy / mg reached through the user's lxserver service, individually toggleable and orderable by search priority; the plugin itself bundles no sources |
 | Artist commands | plain local matching | **index scan + host artist catalog union**: imported remote songs are absent from the `song_artists` join table and invisible to the host REST path, so the index path is mandatory |
-| Artist online songs | top-1 only | whole queue supported, URLs resolved lazily just before playback; temporary queue, nothing imported |
+| Artist online songs | top-1 only | whole queue supported; the queue shape follows the "direct-link play without import" switch (temporary, lazy-resolved and unimported when on; imported as references when off) |
 | Chart playback | — | charts matched dynamically by `name`, played as a queue, no hardcoded chart IDs |
 | Album playback | — | searches albums by name, then fetches the full track list and plays it in album order; duplicate album titles are disambiguated by the artist in the request (tx / wy only) |
 | User playlist sync | — | optional **periodic** sync of "favourites" + custom playlists into the host library, one host playlist per source playlist, append-only, configurable interval |
@@ -22,9 +24,9 @@ Common capabilities — device groups, scheduled tasks, voice/AI chat, advanced 
 | Command priority | local rules first, AI as fallback | fixed controls and command memory stay local-first; **search commands are AI-first with local fallback**, with a circuit breaker after repeated AI failures; volume commands are handled by the speaker itself |
 | Releases | automatic on push to main, date/serial versions | **tag-driven** semver matching the tag (`1.1.0` ↔ `v1.1.0`), version advanced on this branch |
 
-## Built-in lxserver online search
+## lxserver online search (API adapter)
 
-When a voice request misses the local library, an online search runs across both the built-in lxserver source and configured external topone sources, falling back automatically on a miss or error. Search and URL resolution both happen in-process.
+When a voice request misses the local library, an online search runs across both the built-in lxserver adapter and configured external topone sources, falling back automatically on a miss or error. Search and URL resolution **requests are issued in-process by the plugin**, but the actual source service is the lxserver you deploy yourself — the plugin bundles no source or catalogue.
 
 ### Command resolution order (customized)
 
@@ -59,7 +61,7 @@ Album playback is a **two-step fetch**: `GET /api/music/search?type=album` finds
 
 ### Configuration
 
-Settings → Voice → **Built-in lxserver source**:
+Settings → Voice → the **Built-in lxserver** card (its title contains "lxserver"; the toggle is "Enable built-in lxserver").
 
 - **Enable switch**: opt in to built-in search (off by default).
 - **Server URL**: e.g. `https://lx.example.com:9527`.
@@ -68,17 +70,17 @@ Settings → Voice → **Built-in lxserver source**:
 - **Quality fallback** (on by default): when off, only the selected quality is requested.
 - **Sources**: kw / kg / tx / wy / mg, multi-select (at least one required); use the arrows to reorder — the order is the search priority. Sources are searched concurrently and ranked/deduplicated by match score. **Only tx and wy support artist and album lookup**; other sources are skipped.
 - **Search timeout**: 1–30 seconds (default 6); **URL timeout**: 3–60 seconds (default 12).
-- **Online artist queue** (off by default): when the local library has no songs for the requested artist, lxserver fetches a batch of that artist's popular songs and plays the whole queue instead of just the first hit. Only tx and wy support artist lookup; if no URL can be resolved it falls back to the top-1 single. The queue is temporary, and only the first 2 tracks are resolved before playback starts.
+- **Online artist queue** (off by default): when the local library has no songs for the requested artist, lxserver fetches a batch of that artist's popular songs and plays the whole queue instead of just the first hit. Only tx and wy support artist lookup; if no URL can be resolved it falls back to the top-1 single. The queue shape follows the "direct-link play without import" switch: when on, it is a temporary, unimported queue with only the first 2 tracks resolved before playback starts and the rest resolved lazily; when off, the whole queue is imported as references and the host resolves each URL via `/api/music/url` at playback time. Neither shape resolves everything up front.
 - **Chart playback**: say "play the hot chart" or "play the rising chart" and the plugin pulls the whole chart from the service. Charts are matched by their `name` (exact match first, ties broken by source order); no chart IDs are hardcoded. All five sources support charts. An unknown chart or a total first-batch resolution failure produces a TTS notice.
 - **Album playback**: say "play the album Fantasy" or "put on G.E.M.'s Revelation" and the plugin searches the album first, then fetches its full track list. **Only tx and wy support this**; other sources are skipped. Duplicate album titles are disambiguated by the artist named in the request.
-- **Sync user playlists** (off by default): periodically syncs lxserver "favourites" and custom playlists into the host library. Each source playlist maps to one host playlist named `[lx] <name>`; tracks are imported as references and the sync is **append-only**. Requires the built-in source to be enabled with a user token — see [user playlist sync](docs/en/lxserver-playlist-sync.md).
+- **Sync user playlists** (off by default): periodically syncs lxserver "favourites" and custom playlists into the host library. Each source playlist maps to one host playlist named `[lx] <name>`; tracks are imported as references and the sync is **append-only**. Requires the built-in lxserver adapter to be enabled with a user token — see [user playlist sync](docs/en/lxserver-playlist-sync.md).
 - **Playlist sync interval**: 1–1440 minutes (default 60). Saving restarts the heartbeat with the new interval immediately; no plugin restart needed.
 
 Both search response shapes are supported (legacy bare array and v2.1.3+ `{list,...}` object). All field mapping and compatibility fallbacks live in `src/lxserver/provider.ts`.
 
 ### Two test entry points
 
-- **Test connection** (inside the built-in source card): checks only the server URL and token (health probe + token-to-username lookup).
+- **Test connection** (inside the built-in lxserver card): checks only the server URL and token (health probe + token-to-username lookup).
 - **Online search test**: runs the exact same search path as voice playback; the output reports the hit source (`Built-in lxserver` / `External topone`).
 
 ### Common online-search settings
@@ -88,7 +90,7 @@ Search priority, match threshold, timeout, **direct-link play without import**, 
 - **Direct-link play without import** (off by default): results with an http(s) direct URL are pushed straight to the speaker instead of being added to the library — useful for short-lived signed CDN links. The auto-append group is hidden while this is on. In this mode the URL is fetched by the plugin on the spot and never goes through the host's resolver; only when the speaker cannot decode the source format (webm/opus/flac/m4a and friends) does playback borrow the host's `/api/v1/proxy/transcode`. The queue's direct-URL cache is valid for 5 minutes and re-resolved right before playback once stale.
 - With the switch off, **hits are imported as references (resolution-type source)**: the library stores how to obtain the track, never the direct URL. At playback time the host calls back into `POST /api/music/url` to resolve a fresh URL, so entries never rot when signatures expire, can be favourited and replayed, and `dedup_key` keeps one row per track. The first play costs one extra resolve round-trip (~0.3–1s).
   - Built-in lxserver: the reference holds `platform + track identity`, so the URL is re-fetched by id.
-  - External topone sources: the reference records **how the track was found** (source id, keyword and title/artist/duration hints) and playback re-runs that search, falling back to other enabled sources in configured order if the original source is missing or fails.
+  - External topone sources: the reference records **how the track was found** (source id, keyword and title/artist/duration hints) and playback **re-runs that search on the original source only**; if that source is removed, disabled or the search fails, resolution fails — different sources have different catalogues, so switching source for the same keyword could play a different song.
 
 ## User playlist sync (customized)
 

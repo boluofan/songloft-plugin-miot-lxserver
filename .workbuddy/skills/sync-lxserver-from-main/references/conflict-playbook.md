@@ -8,8 +8,8 @@
 
 | 定制能力 | 主要落点 | 绝不能丢的东西 |
 | --- | --- | --- |
-| 内置 lxserver 在线搜索源 | `src/lxserver/*`（client/provider/ref/types）、`config/manager.ts`、`frontend/.../VoiceSettings.tsx`、`src/voicecmd/online_searcher.ts` | 配置项 `external_search_*` 的读写兼容；音源别名只用 `kw/kg/tx/wy/mg` |
-| 在线歌手队列 + 直链懒解析 | `player/manager.ts`（`setSongUrlResolver` 钩子）、`online_searcher.searchArtistQueue` | 临播前补 `song.url`；lookahead 不递归；在线队列 `order`、本地队列 `random` |
+| 内置 lxserver 接口对接（插件不含音源，音源由用户自建服务提供） | `src/lxserver/*`（client/provider/ref/types）、`config/manager.ts`、`frontend/.../VoiceSettings.tsx`、`src/voicecmd/online_searcher.ts`（单曲搜索 / topone 引用 / 导入播放）、`src/voicecmd/lx_queue_searcher.ts`（队列）、`src/voicecmd/direct_url.ts`（直链可播/签名判定） | 配置项 `external_search_*` 的读写兼容；音源别名只用 `kw/kg/tx/wy/mg` |
+| 在线歌手/榜单/专辑队列 + 直链懒解析 | `player/manager.ts`（`setSongUrlResolver` 钩子）、`src/voicecmd/lx_queue_searcher.ts`（`LxQueueSearcher.searchArtistQueue` 等）、`src/music/service.ts`（`queueSearcher` + `playOnlineQueue`） | 临播前补 `song.url`；lookahead 只预取下一首、不递归；在线队列 `order`、本地队列 `random` |
 | 命中以「引用」入库 + 宿主解析回调 | `src/handlers/music_url.ts`、`src/lxserver/ref.ts` | `plugin_entry_path` = `miot`；`decodeAnyRef` 的向后兼容；直推模式曲目 `url` 留空、由钩子按 TTL 现取 |
 | 歌手口令全曲库匹配 | `src/indexing/manager.ts` 的 `resolveArtistSongs`、`music/service.ts` 的 `executePlayArtist` | **两条链路取并集**（索引扫描必跑 + 宿主名录增量）；remote 歌因不写 `song_artists` 只能靠索引链路 |
 | 收藏状态走 song-ids | `src/utils/playlist_membership.ts`、`handlers/playlist.ts` | 空 `{ids:[],total:0}` 判「不在」；404 降级 `getSongs` |
@@ -66,7 +66,7 @@
 
 ## 6. 合并后的自检清单
 
-- [ ] 定制五件事仍可用：内置 lxserver 搜索、在线歌手队列、引用入库 + `/music/url` 回调、歌手名录并集、收藏 song-ids
+- [ ] 定制能力仍可用：内置 lxserver 接口对接搜索、歌手/榜单/专辑在线队列、引用入库 + `/music/url` 回调、歌手名录并集、收藏 song-ids、歌词提供者随对接开关启停
 - [ ] 没有留下两份等价实现（选了「采用上游」就必须删掉本地那份）
 - [ ] `git cherry lxserver main` 里没有残留的 `+`
 - [ ] `scripts/verify.sh` 全绿（tsc + 全量测试 + validate）

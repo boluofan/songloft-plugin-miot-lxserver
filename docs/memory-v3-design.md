@@ -2,7 +2,7 @@
 
 ## 定位
 
-Voice Memory V3 在 V1 精确口令和 V2 实体解析之上增加可视化管理，不替代实时 resolver。固定控制命令仍然绝对优先，语音顺序保持为：固定控制命令、V1 exact、V2 entity、歌曲/歌单规则、AI fallback。
+Voice Memory V3 在 V1 精确口令和 V2 实体解析之上增加可视化管理，不替代实时 resolver。固定控制命令仍然绝对优先，语音顺序保持为：固定控制命令、V1 exact、V2 entity、AI 口令解析、歌曲/歌单规则、AI 对话兜底。
 
 V3 只管理单曲记忆，不接管歌单匹配，不修改 AI API、提示词或账号认证。
 
@@ -31,7 +31,7 @@ V3 只管理单曲记忆，不接管歌单匹配，不修改 AI API、提示词�
 
 ## 歧义记录
 
-V2 resolver 已明确返回 `ambiguous` 时，VoiceEngine 异步记录 query、原因、候选摘要、出现次数和最后时间，然后继续原规则及 AI fallback。
+V2 resolver 已明确返回 `ambiguous` 时，VoiceEngine 异步记录 query、原因、候选摘要、出现次数和最后时间，然后继续 AI 口令解析、原规则及 AI 对话兜底。
 
 歧义数据使用独立的 `memory:v3:ambiguous` storage key，最多保留最近 20 条并防抖保存。读取或写入失败不会改变语音处理结果，也不会覆盖 `memory:v1:records`。
 

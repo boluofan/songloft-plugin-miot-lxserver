@@ -477,7 +477,7 @@ export class PlaylistManager {
   private tempStartSongId = 0;
   // 歌手在线歌曲的懒解析钩子：临时队列里 url 为空的曲目在起播前调它补直链。
   // 在线音源（lxserver）解析一首要 200~400ms，10 首串起来首播要等数秒，所以队列先拿
-  // 元数据占位、只在临播时解析当前首（并预解析后两首）。只在 playWithSongs 的临时队列
+  // 元数据占位、只在临播时解析当前首（并预解析下一首）。只在 playWithSongs 的临时队列
   // 上有意义；换队列后由调用方覆盖，旧闭包对未知歌曲返回 '' 即退化为原行为。
   private songUrlResolver: ((song: Song) => Promise<string>) | null = null;
   // 按曲目登记的懒解析 URL：追加进临时队列的在线歌曲临播前才取直链（签名链接有 TTL）。
