@@ -90,6 +90,23 @@ test('userPlaylists 只取收藏与自建歌单，跳过试听列表', async t =
   assert.ok(requests.some(u => u.endsWith('/api/user/list')));
 });
 
+test('userPlaylists 封面：顶层 picUrl 会补进 meta（kg/wy 歌单条目形态）', async t => {
+  installSongloft(t);
+  const load = loader({ '../types': {} });
+  const { LxServerClient } = load('../src/lxserver/client.ts');
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = String(url);
+    if (u.includes('/api/user/auth/verify')) return jsonResp({ valid: true, username: 'tester' });
+    return jsonResp({
+      // 歌单条目把封面放在顶层 picUrl，meta 里没有——只认 img 会整批丢封面
+      loveList: [{ ...songItem('c1', '收藏歌', 'wy'), picUrl: 'http://p1.music.126.net/a.jpg' }],
+    });
+  });
+
+  const lists = await new LxServerClient(baseConfig()).userPlaylists();
+  assert.equal(lists[0].songs[0].cover, 'https://p1.music.126.net/a.jpg', 'picUrl 补位并升 https');
+});
+
 test('匿名 token 不请求用户歌单', async t => {
   installSongloft(t);
   const load = loader({ '../types': {} });

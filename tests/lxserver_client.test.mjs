@@ -69,6 +69,21 @@ test('search 200 错误信封抛 LxError 而非静默为空', async t => {
   await assert.rejects(() => client.searchSongs('xx', '晴天'), (e) => e instanceof LxError && /不支持的音源/.test(e.message));
 });
 
+test('search 封面字段：只给 picUrl 的源（kg/wy）也能取到，且 img 优先', async t => {
+  setupFetch(t, () => jsonResp({
+    list: [
+      // kg/wy 的 songInfo 把封面放在 picUrl，没有 img
+      songInfo({ source: 'kg', songmid: 'k1', img: undefined, picUrl: 'http://imge.kugou.com/stdmusic/1000/a.jpg' }),
+      // 两者都有时保持既有优先级：img 胜出
+      songInfo({ source: 'tx', songmid: 't1', img: 'https://y.gtimg.cn/img.jpg', picUrl: 'https://y.gtimg.cn/pic.jpg' }),
+    ],
+  }));
+  const client = new LxServerClient(config());
+  const tracks = await client.searchSongs('kg', '晴天');
+  assert.equal(tracks[0].cover, 'https://imge.kugou.com/stdmusic/1000/a.jpg', 'picUrl 兜底并升 https');
+  assert.equal(tracks[1].cover, 'https://y.gtimg.cn/img.jpg', 'img 优先于 picUrl');
+});
+
 test('平台主 ID 规则：kg 用 hash、mg 用 copyrightId、其余 songmid', async t => {
   setupFetch(t, () => jsonResp([
     songInfo({ source: 'kg', songmid: 'numeric', hash: 'HASH123' }),

@@ -450,7 +450,7 @@ export class LxServerClient {
         : item;
       const merged: Record<string, unknown> = { ...meta };
       // 顶层补 meta 的空缺（老版本条目可能只有简字段）
-      for (const key of ['source', 'name', 'singer', 'interval', 'img', 'cover', 'albumName', 'album', 'types', 'songmid', 'hash', 'copyrightId', 'musicId', 'id']) {
+      for (const key of ['source', 'name', 'singer', 'interval', 'img', 'picUrl', 'cover', 'albumName', 'album', 'types', 'songmid', 'hash', 'copyrightId', 'musicId', 'id']) {
         if (merged[key] === undefined || merged[key] === '' || merged[key] === null) {
           if (item[key] !== undefined) merged[key] = item[key];
         }
@@ -481,7 +481,7 @@ export class LxServerClient {
       singer: String(item.singer ?? ''),
       album: String(item.albumName ?? item.album ?? ''),
       duration: intervalToSeconds(item.interval, item._interval),
-      cover: normalizeCover(String(item.img ?? item.cover ?? item.coverUrl ?? '')),
+      cover: normalizeCover(String(item.img ?? item.picUrl ?? item.cover ?? item.coverUrl ?? '')),
       source,
       quality: String(lastType ?? ''),
       raw: item,
