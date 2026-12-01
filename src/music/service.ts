@@ -178,6 +178,21 @@ const normalizeCommandText = (text: string): string => text.trim().replace(/^[�
 const SEARCH_COMMAND_TYPES = new Set(['play_song', 'play_playlist', 'play_artist', 'play_chart', 'play_album']);
 const BUILTIN_STOP_KEYWORDS = ['暂停播放', '停止播放', '暂停音乐', '停一下', 'pause', 'stop', '暂停'];
 
+/**
+ * 歌单意图线索词：出现这些词才认为用户明确在说「歌单」。
+ * 用于语音意图仲裁的两条规则（见 arbitratePlaylistIntent）：
+ * - 有线索时，允许把 AI 判成点歌的口令改判成歌单（救「放一下我的收藏」这类没关键词的口语）；
+ * - 无线索时，AI 给出的 play_playlist 必须过「与歌手/歌名同名」检查才能生效。
+ * 「我的」不算线索：「播放我的邓紫棋」依然是歌手意图。
+ */
+const PLAYLIST_CUE_PATTERN = /(歌单|列表|清单|收藏|喜欢的音乐|喜欢的歌|爱听的)/;
+
+/** 口令里是否明确提到歌单。语音意图仲裁的入口判定，独立导出便于测试。 */
+export function hasPlaylistCue(text: string): boolean {
+  return PLAYLIST_CUE_PATTERN.test(text ?? '');
+}
+
+
 /** 只为有明确音乐请求线索的分析失败播报提示；未识别的普通请求仍交给小爱。 */
 function hasMusicRequestCue(query: string): boolean {
   return /播放|点播|(?:听|播|放|来)[^，。！？!?]*(?:音乐|歌曲|歌单|专辑)|(?:来|放|播|听)(?:一|两|几|[0-9]+)首/.test(query);
@@ -401,9 +416,12 @@ export class MusicCommandService {
         traceConversation(msg, `AI 分析：${aiResult.action}（${aiResult.confidence}）；参数：${JSON.stringify(aiResult.params)}`);
         songloft.log.info(`[MusicCommandService] [AI] Done: action=${aiResult.action} confidence=${aiResult.confidence} params=${JSON.stringify(aiResult.params)}`);
         if (aiResult.confidence !== 'low' && aiResult.action !== 'unknown') {
-          songloft.log.info(`[MusicCommandService] [AI] → Executing (action=${aiResult.action})`);
-          const playedSong = await this.executeAIResult(aiResult, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content });
-          if (memoryEnabled && (aiResult.action === 'play_song' || aiResult.action === 'play_artist') && playedSong) {
+          // 歌单/歌手同名会互相抢戏（曲库里大量歌单是自动生成的歌手歌单），
+          // 执行前用本地索引做一次确定性仲裁，见 arbitratePlaylistIntent。
+          const arbitrated = this.arbitratePlaylistIntent(query, aiResult);
+          songloft.log.info(`[MusicCommandService] [AI] → Executing (action=${arbitrated.action})`);
+          const playedSong = await this.executeAIResult(arbitrated, accountId, msg.device_id, { current: options.current, nativeReply: msg.message.response.answer[0]?.content });
+          if (memoryEnabled && (arbitrated.action === 'play_song' || arbitrated.action === 'play_artist') && playedSong) {
             this.queueMemorySuccess(query, playedSong);
           }
           return true;
@@ -1072,6 +1090,46 @@ export class MusicCommandService {
 
     this.tryResumePlayback(result.command.type, wasPlaying, pm, accountId, deviceId);
     return playedSong;
+  }
+
+  /**
+   * 语音口令的「歌单 vs 歌手」意图仲裁。
+   *
+   * 本地规则路径不会误判：play_playlist 必须说「播放歌单/放歌单/播放列表」才进得来。
+   * 风险只存在于 AI 路径——曲库里大量歌单与歌手同名（实测某曲库 20 个歌单里有 11 个
+   * 是自动生成的歌手歌单），「播放邓紫棋」一旦被解析成 play_playlist 就只播一个歌单，
+   * 而不是这位歌手的全部歌曲。
+   *
+   * 规则是确定性的，不依赖模型自觉：
+   * 1. AI 说 play_playlist，但口令没有歌单线索，且名字与曲库歌手/歌名撞车 → 降级成点歌；
+   * 2. 口令有歌单线索，AI 却判成不带 artist 的 play_song → 名字能以 40 分以上命中
+   *    非空歌单时改判成 play_playlist。
+   */
+  private arbitratePlaylistIntent(query: string, result: AIAnalysisResult): AIAnalysisResult {
+    const cue = hasPlaylistCue(query);
+
+    if (result.action === 'play_playlist') {
+      const name = String(result.params.playlist ?? '').trim();
+      // 用户自己说了歌单 → 放行（此时「播放歌单 邓紫棋」就是要这个歌单）
+      if (!name || cue) return result;
+      if (!this.indexingManager?.isConfusableWithArtistOrSong?.(name)) return result;
+      const asArtist = (this.indexingManager?.findSongsByArtist?.(name, { includeLibrary: true })?.length ?? 0) > 0;
+      const action = asArtist ? 'play_artist' : 'play_song';
+      songloft.log.info(`[MusicCommandService] [Arbitrate] play_playlist("${name}") → ${action}（口令无歌单线索，且与曲库歌手/歌名同名）`);
+      return { action, params: asArtist ? { artist: name } : { name }, confidence: result.confidence };
+    }
+
+    // 只纠不带 artist 的 play_song：「播放周杰伦的晴天」这类已经给了歌手，不能改判成歌单
+    if (cue && result.action === 'play_song' && !result.params.artist) {
+      const name = String(result.params.name ?? '').trim();
+      const playlist = name ? this.indexingManager?.matchPlaylistName?.(name) : null;
+      if (playlist) {
+        songloft.log.info(`[MusicCommandService] [Arbitrate] play_song("${name}") → play_playlist("${playlist.name}")（口令含歌单线索）`);
+        return { action: 'play_playlist', params: { playlist: playlist.name }, confidence: 'high' };
+      }
+    }
+
+    return result;
   }
 
   /**

@@ -916,6 +916,59 @@ export class IndexingManager {
   }
 
   /**
+   * 判断一个名字是否与曲库里的歌手名或歌曲标题撞车。
+   *
+   * 用于语音口令的「歌单 vs 歌手」歧义裁决：用户只说了「播放邓紫棋」而 AI 却解析成
+   * play_playlist("邓紫棋") 时，且曲库里确实存在同名歌手/同名歌曲，就按点歌处理。
+   *
+   * 数据源必须是内存索引 `songs[]`，不能用 `GET /songs/names?field=artist` 名录：
+   * 插件以解析型引用导入的 remote 歌只写 `songs` 表、不写 `song_artists` 关联表，
+   * 名录会漏掉这批歌手（实测某曲库 1303 首歌的名录只有 125 个歌手）。
+   *
+   * 判定用「精确 + 双向包含」，不用编辑距离：
+   * - 歌单名可能比歌手短（歌单「G.E.M.邓紫棋」↔ 用户说「邓紫棋」）；
+   * - 也可能长（歌单「周杰伦-Unknown Album」↔ 用户说「周杰伦」）；
+   * - 编辑距离这类弱命中（ASR 丢字后 17 分）噪声太大，交给 AI 语义判断，不在这里拍。
+   */
+  isConfusableWithArtistOrSong(name: string): boolean {
+    const key = normalizeForMatch(name);
+    if (!key) return false;
+    const keyHasBody = key.length >= 2;
+    return this.songs.some(s => {
+      if (s.artistLower === key || s.titleLower === key) return true;
+      if (!keyHasBody) return false;
+      return s.artistLower.includes(key) || (s.artistLower.length >= 2 && key.includes(s.artistLower));
+    });
+  }
+
+  /**
+   * 按最低得分匹配歌单名。用于把 AI 判成点歌、但用户其实在说歌单的口令纠偏。
+   *
+   * 与 `searchPlaylist` 的区别是要卡阈值：那边「score > 0 就收」适合用户已明说歌单的
+   * 场景；纠偏属于**改判**，误改代价高，所以只认精确(100)、候选项包含关键词(50+)、
+   * 关键词包含候选项(40+) 三档，编辑距离类的弱命中一律不纠。
+   *
+   * @param name - AI 解析出的名字
+   * @param minScore - 最低接受得分，默认 40
+   * @returns 命中的歌单（跳过空歌单），未达阈值返回 null
+   */
+  matchPlaylistName(name: string, minScore = 40): IndexedPlaylist | null {
+    const key = normalizeForMatch(name);
+    if (!key) return null;
+    let best: IndexedPlaylist | null = null;
+    let bestScore = 0;
+    for (const pl of this.playlists) {
+      if (pl.songCount <= 0) continue;
+      const score = fuzzyScoreLower(key, pl.nameLower);
+      if (score > bestScore) {
+        bestScore = score;
+        best = pl;
+      }
+    }
+    return best && bestScore >= minScore ? best : null;
+  }
+
+  /**
    * 带按需刷新的歌单查找。
    *
    * 歌单内存索引只在插件启动时构建一次，运行期间新建的歌单不在索引里，
