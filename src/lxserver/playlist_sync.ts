@@ -17,6 +17,10 @@ import { createProviderCache } from './provider_cache';
 import { buildSongRef, PLUGIN_ENTRY_PATH } from './ref';
 import type { LXTrack, LXUserPlaylist } from './types';
 
+/** 宿主 songs.create 的入参/返回形态（由 SDK 声明推导，避免锁死具体版本） */
+type CreateInput = Parameters<typeof songloft.songs.create>[0][number];
+type CreateResult = Awaited<ReturnType<typeof songloft.songs.create>>[number];
+
 /** 同步出来的宿主歌单名前缀：一眼可辨，也避免覆盖用户同名歌单 */
 export const SYNC_PLAYLIST_PREFIX = '[lx] ';
 
@@ -185,9 +189,12 @@ export class PlaylistSyncService {
     return { ok: errors.length === 0, playlists, added, errors };
   }
 
-  /** 曲目 → 宿主 /songs/remote 条目：解析型引用，url 留空 */
-  private buildRemoteItems(tracks: LXTrack[], quality: string): Array<Record<string, unknown>> {
-    const items: Array<Record<string, unknown>> = [];
+  /**
+   * 曲目 → 宿主 songs.create 入参：解析型引用，url 留空。
+   * 字段是 camelCase（桥接契约），pluginEntryPath 由宿主自动填当前插件，无需传。
+   */
+  private buildRemoteItems(tracks: LXTrack[], quality: string): CreateInput[] {
+    const items: CreateInput[] = [];
     const seen = new Set<string>();
     for (const track of tracks) {
       if (!track.name || !track.id) continue;
@@ -198,34 +205,78 @@ export class PlaylistSyncService {
         title: track.name,
         artist: track.singer || '',
         album: track.album || '',
-        cover_url: track.cover || '',
+        coverUrl: track.cover || '',
         duration: track.duration || 0,
         url: '',
-        plugin_entry_path: PLUGIN_ENTRY_PATH,
-        source_data: JSON.stringify(buildSongRef(track, quality)),
-        dedup_key: `lxserver:${key}`,
+        sourceData: JSON.stringify(buildSongRef(track, quality)),
+        dedupKey: `lxserver:${key}`,
       });
     }
     return items;
   }
 
-  /** 批量入库；返回与入参对应的宿主歌曲 id（去重后） */
-  private async batchImport(items: Array<Record<string, unknown>>): Promise<number[]> {
+  /**
+   * 批量入库；返回与入参对应的宿主歌曲 id（去重后）。
+   *
+   * 主路径走 JS 桥接 songs.create，并传 probeMetadata:false 关掉宿主的「导入即探测」：
+   * 否则每轮同步都会让宿主把整份歌单逐首解析 URL + ffprobe，在 lxserver 侧放大成几百次
+   * 解析请求。本插件 SDK 锁在 2.18.0，create 的类型签名只有一个参数，故照 navidrome
+   * 插件的做法显式 cast 成带 options 的版本（宿主 2.13.10 起认这个字段）。
+   *
+   * 桥接不可用（老宿主没有 songs.create）或返回不完整时降级到 HTTP /songs/remote，
+   * 并把 camelCase 入参转回该接口的 snake_case 契约。降级路径会重新触发探测，但老宿主
+   * 本就没有关闭开关，行为与改造前一致，不会更差。
+   */
+  private async batchImport(items: CreateInput[]): Promise<number[]> {
+    if (items.length === 0) return [];
+
+    try {
+      const createWithProbe = songloft.songs.create as (
+        inputs: CreateInput[],
+        options: { probeMetadata: boolean },
+      ) => Promise<CreateResult[]>;
+      const records = await createWithProbe(items, { probeMetadata: false });
+      if (
+        records.length === items.length &&
+        records.every(r => r && Number.isSafeInteger(r.id) && r.id > 0)
+      ) {
+        return records.map(r => Number(r.id));
+      }
+      songloft.log.warn('[LxPlaylistSync] songs.create returned incomplete result, fallback to HTTP');
+    } catch (e) {
+      songloft.log.info('[LxPlaylistSync] songs.create bridge unavailable, fallback to HTTP: ' + String(e));
+    }
+    return this.batchImportHTTP(items);
+  }
+
+  /** HTTP 兜底：老宿主没有 songs.create 桥接时走 REST，字段用 snake_case 且需显式带音源标识 */
+  private async batchImportHTTP(items: CreateInput[]): Promise<number[]> {
     try {
       const token = await songloft.plugin.getToken();
       const base = await getHostAPIBaseUrl();
+      const body = items.map(s => ({
+        title: s.title,
+        artist: s.artist,
+        album: s.album,
+        cover_url: s.coverUrl,
+        duration: s.duration,
+        url: s.url,
+        plugin_entry_path: PLUGIN_ENTRY_PATH,
+        source_data: s.sourceData,
+        dedup_key: s.dedupKey,
+      }));
       const resp = await fetch(base + '/api/v1/songs/remote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify(items),
+        body: JSON.stringify(body),
       });
       const text = await resp.text();
       if (!resp.ok) {
         songloft.log.warn(`[LxPlaylistSync] import failed status=${resp.status}: ${text}`);
         return [];
       }
-      const body = JSON.parse(text) as RemoteSongResponse;
-      return (body?.songs ?? []).map(s => Number(s?.id ?? 0)).filter(id => id > 0);
+      const parsed = JSON.parse(text) as RemoteSongResponse;
+      return (parsed?.songs ?? []).map(s => Number(s?.id ?? 0)).filter(id => id > 0);
     } catch (e) {
       songloft.log.warn('[LxPlaylistSync] import error: ' + String(e));
       return [];

@@ -148,6 +148,7 @@ function syncFixture(t, opts = {}) {
   };
   const configManager = { getConfig: async () => cfg };
   const requests = [];
+  const createCalls = [];
   let nextId = 100;
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const u = String(url);
@@ -165,6 +166,14 @@ function syncFixture(t, opts = {}) {
   globalThis.songloft = {
     log: { info() {}, warn() {}, error() {} },
     plugin: { getToken: async () => 'ptok' },
+    songs: {
+      create: async (inputs, options) => {
+        createCalls.push({ inputs, options });
+        if (opts.bridgeError) throw new Error(opts.bridgeError);
+        if (opts.bridgeIncomplete) return inputs.slice(0, -1).map(() => ({ id: nextId++ }));
+        return inputs.map(() => ({ id: nextId++ }));
+      },
+    },
     playlists: {
       list: async () => opts.hostPlaylists ?? [],
       getSongs: async () => (opts.hostSongs ?? []).map(id => ({ id })),
@@ -178,10 +187,10 @@ function syncFixture(t, opts = {}) {
     },
   });
   const mod = load('../src/lxserver/playlist_sync.ts');
-  return { svc: new mod.PlaylistSyncService(configManager), requests, cfg, ...mod };
+  return { svc: new mod.PlaylistSyncService(configManager), requests, createCalls, cfg, ...mod };
 }
 
-test('runOnce 为每个歌单建宿主歌单，曲目以解析型引用批量入库', async t => {
+test('runOnce 为每个歌单建宿主歌单，曲目以解析型引用经桥接批量入库', async t => {
   const f = syncFixture(t);
   const r = await f.svc.runOnce();
   assert.equal(r.ok, true);
@@ -190,13 +199,44 @@ test('runOnce 为每个歌单建宿主歌单，曲目以解析型引用批量入
 
   const creates = f.requests.filter(x => x.method === 'POST' && x.url.endsWith('/api/v1/playlists'));
   assert.deepEqual(creates.map(x => x.body.name), ['[lx] 我的收藏', '[lx] 自建一']);
+  // 主路径走 songs.create 桥接，且必须关掉导入即探测，否则宿主会整份歌单逐首解析 URL
+  assert.equal(f.createCalls.length, 2);
+  assert.deepEqual(f.createCalls.map(c => c.options), [
+    { probeMetadata: false }, { probeMetadata: false },
+  ]);
+  assert.equal(f.requests.some(x => x.url.endsWith('/api/v1/songs/remote')), false);
+  const first = f.createCalls[0].inputs[0];
+  assert.equal(first.url, '');
+  assert.equal(first.coverUrl, '');
+  assert.equal(first.dedupKey, 'lxserver:tx:a1');
+  assert.equal(JSON.parse(first.sourceData).platform, 'tx');
+  // 桥接由宿主自动填 entryPath，入参不再带 snake_case 字段
+  assert.equal('plugin_entry_path' in first, false);
+  assert.equal('source_data' in first, false);
+});
+
+test('songs.create 抛错时降级到 HTTP /songs/remote 仍完成入库', async t => {
+  const f = syncFixture(t, { bridgeError: 'bridge not found' });
+  const r = await f.svc.runOnce();
+  assert.equal(r.ok, true);
+  assert.equal(r.added, 2);
+  assert.equal(f.createCalls.length, 2);
   const imports = f.requests.filter(x => x.url.endsWith('/api/v1/songs/remote'));
   assert.equal(imports.length, 2);
   const first = imports[0].body[0];
-  assert.equal(first.url, '');
+  // 兜底路径转回 snake_case，且显式带音源标识
   assert.equal(first.plugin_entry_path, 'miot');
   assert.equal(first.dedup_key, 'lxserver:tx:a1');
   assert.equal(JSON.parse(first.source_data).platform, 'tx');
+  assert.equal('sourceData' in first, false);
+});
+
+test('songs.create 返回数量不符时降级到 HTTP，避免漏入库', async t => {
+  const f = syncFixture(t, { bridgeIncomplete: true });
+  const r = await f.svc.runOnce();
+  assert.equal(r.ok, true);
+  assert.equal(r.added, 2);
+  assert.equal(f.requests.filter(x => x.url.endsWith('/api/v1/songs/remote')).length, 2);
 });
 
 test('只增不删：已有歌曲不重复追加，也不会删除宿主用户手动加的歌', async t => {
