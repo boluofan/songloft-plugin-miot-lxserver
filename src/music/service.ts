@@ -29,7 +29,7 @@ import type { MemoryRecord } from '../memory';
 import type { OnlineSearchResult } from '../voicecmd/online_searcher';
 import type { OnlineArtistQueue } from '../voicecmd/lx_queue_searcher';
 import type { ConversationMessage, VoiceCommand, PlayMode, AIConfig, AIAnalysisResult, SearchPriority } from '../types';
-import { getDefaultVoiceCommands, normalizeChartSpeechName, parseSpeechSource } from '../voicecmd/defaults';
+import { getDefaultVoiceCommands, normalizeChartSpeechName, parseSpeechSource, isIntercomCommandType } from '../voicecmd/defaults';
 import { conversationQuery, traceConversation } from '../conversation/query';
 export { getDefaultVoiceCommands } from '../voicecmd/defaults';
 
@@ -919,7 +919,7 @@ export class MusicCommandService {
     }
 
     const enabledCommands = commands
-      .filter(cmd => cmd.enabled)
+      .filter(cmd => cmd.enabled && !isIntercomCommandType(cmd.type))
       .map(cmd => ({
         cmd,
         priority: COMMAND_PRIORITY[cmd.type] ?? 99,
