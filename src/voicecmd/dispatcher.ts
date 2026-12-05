@@ -43,9 +43,43 @@ export class VoiceDispatcher {
     this.versions.set(scope, version);
     this.music.cancelPendingResume(message.account_id, message.device_id);
     const current = () => !this.closed && this.versions.get(scope) === version;
-    void this.dispatch(message, text, current).catch(error => songloft.log.warn(`[VoiceDispatcher] failed=${String(error)}`));
+    // 物理静音抢占：拿到点歌请求的最早时刻就同步启动静音，与后续规则匹配/AI 分析并行；
+    // 早一秒静音就少一秒官方回答。用 Promise 传代号给 dispatch，在所有退出路径兜底恢复。
+    const mute = hasExplicitMusicRequest(text)
+      ? this.startTakeoverMute(message.account_id, message.device_id, current)
+      : Promise.resolve(0);
+    void this.dispatch(message, text, current, mute).catch(error => songloft.log.warn(`[VoiceDispatcher] failed=${String(error)}`));
   }
-  private async dispatch(message: ConversationMessage, text: string, current: () => boolean): Promise<void> {
+
+  /** 启动物理静音抢占；开关关闭、无方法、失败时返回 0。 */
+  private async startTakeoverMute(account: string, device: string, current: () => boolean): Promise<number> {
+    try {
+      const config = await this.config.getConfig();
+      if (config.interrupt_mute_enabled === false || !this.music.muteForTakeover)
+        return 0;
+      const generation = await this.music.muteForTakeover(account, device, current);
+      return generation;
+    } catch (error) {
+      songloft.log.warn(`[VoiceDispatcher] takeover_mute_failed=${String(error)}`);
+      return 0;
+    }
+  }
+
+  private async dispatch(message: ConversationMessage, text: string, current: () => boolean, mute: Promise<number>): Promise<void> {
+    const account = message.account_id, device = message.device_id;
+    try {
+      await this.dispatchInner(message, text, current);
+    } finally {
+      // 所有退出路径兜底恢复音量：搜歌失败/未命中/聊天兜底/异常都不能留下永久静音。
+      // 推歌成功时 preparePlayURL 已在真歌入队前恢复，这里幂等空操作。
+      const generation = await (mute ?? Promise.resolve(0)).catch(() => 0);
+      if (generation)
+        await Promise.resolve(this.music.unmuteForTakeover?.(account, device, generation)).catch(error =>
+          songloft.log.warn(`[VoiceDispatcher] takeover_unmute_failed=${String(error)}`));
+    }
+  }
+
+  private async dispatchInner(message: ConversationMessage, text: string, current: () => boolean): Promise<void> {
     const account = message.account_id, device = message.device_id;
     const config = await this.config.getChatConfig().catch(error => {
       songloft.log.warn(`[VoiceDispatcher] chat_config_failed=${String(error)}`);

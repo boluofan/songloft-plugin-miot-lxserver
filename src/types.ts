@@ -196,6 +196,7 @@ export interface PluginConfig {
   touchscreen_lyrics_enabled?: boolean; // 触屏歌词：逐首匹配云端曲库以在触屏音箱显示歌词
   interrupt_tts_hint_enabled: boolean;
   interrupt_tts_hint_text: string;
+  interrupt_mute_enabled: boolean;
   play_announcement_enabled: boolean;
   play_announcement_template: string;
   play_announcement_wait_mode: 'auto' | 'fixed' | 'poll';

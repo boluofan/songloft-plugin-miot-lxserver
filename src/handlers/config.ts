@@ -134,6 +134,7 @@ export function registerConfigHandlers(
           interrupt_tts_hint_enabled: !!config.interrupt_tts_hint_enabled,
           interrupt_tts_hint_text:
             config.interrupt_tts_hint_text || '正在搜索，请稍候',
+          interrupt_mute_enabled: config.interrupt_mute_enabled !== false,
           play_announcement_enabled: !!config.play_announcement_enabled,
           play_announcement_template:
             config.play_announcement_template || '即将播放{artist}的{song}',
@@ -358,6 +359,11 @@ export function registerConfigHandlers(
           typeof body.interrupt_tts_hint_text === 'string'
             ? body.interrupt_tts_hint_text.trim()
             : '正在搜索，请稍候';
+      }
+
+      // 更新 interrupt_mute_enabled（物理静音抢占）
+      if (body.interrupt_mute_enabled !== undefined) {
+        config.interrupt_mute_enabled = !!body.interrupt_mute_enabled;
       }
 
       // 更新播放公告配置

@@ -28,6 +28,23 @@ interface PreparedPlayback {
 /** 两轮停止之间的间隔，只需覆盖固件转入媒体播放所需的落定时间。 */
 const INTERRUPT_SETTLE_DELAY_MS = 600;
 
+/** 物理静音抢占：超时兜底，防止任何异常路径留下永久静音的音箱。 */
+const TAKEOVER_MUTE_TIMEOUT_MS = 15000;
+
+/** 一次物理静音会话：记住原音量，供推歌前或兜底恢复。 */
+interface TakeoverMute {
+  /** 每设备递增的代号，旧请求的恢复不得解除新请求的静音。 */
+  generation: number;
+  /** 静音前的音量；<0 表示未读到，此时不静音。 */
+  originalVolume: number;
+  /** 静音动作完成的信号：推歌前必须等它，避免静音晚于推歌把歌闷住。 */
+  ready: Promise<void>;
+  /** 超时兜底定时器。 */
+  timer: ReturnType<typeof setTimeout>;
+  /** 音量已恢复，后续恢复调用为幂等空操作。 */
+  restored: boolean;
+}
+
 function encodePlaybackQueryForSpeaker(url: string, serverHost?: string): string {
   const base = serverHost?.trim().replace(/\/$/, '');
   if (!base || !url.startsWith(base + '/')) return url;
@@ -71,6 +88,8 @@ export class MinaService {
   /** 缓存设备ID → MIoT DID（MiIO RPC 使用） */
   private deviceMiotDIDCache: Map<string, string>;
   private interruptions = new Map<string, object>();
+  /** 物理静音抢占会话，按设备记录原音量与代号。 */
+  private takeoverMutes = new Map<string, TakeoverMute>();
   private onControl?: (account: string, device: string) => void;
   setOnControl(callback: (account: string, device: string) => void): void { this.onControl = callback; }
   notifyControl(account: string, device: string): void { this.onControl?.(account, device); }
@@ -240,6 +259,8 @@ export class MinaService {
         reserve: () => client.reservePlaybackQueue(deviceId),
         play: async () => {
           if (!isCurrent()) return false;
+          // 物理静音抢占：真歌入队前恢复音量，确保用户能听见这首歌。无会话时为空操作。
+          await this.restoreActiveMute(accountId, deviceId);
           try {
             return await play();
           } catch (e) {
@@ -404,6 +425,123 @@ export class MinaService {
       songloft.log.warn('[MinaService] Failed to save synced volume to config: ' + String(e));
     }
     return volume;
+  }
+
+  // ===== 物理静音抢占 =====
+
+  /**
+   * 收到明确点歌请求时立刻把音箱音量压到 0，让官方回答"说得出但听不见"。
+   *
+   * 借鉴 trackferry：不切播放通道（不同于静音音频占位），所以没有空白期；等真歌推流时
+   * 再恢复音量。底层 client.setVolume 直发，不写本地配置，避免把用户音量抖成 0。
+   *
+   * 必须先读到原音量再静音：读不到就放弃（否则无法恢复，会留下永久静音）。已有会话沿用
+   * 其原音量与代号，避免把恢复基准覆盖成 0。
+   *
+   * 返回本次会话代号；返回 0 表示未静音（无客户端 / 读不到原音量 / 明确失败）。调用方
+   * 必须在推歌前或失败兜底时用该代号恢复音量。
+   */
+  async muteForTakeover(accountId: string, deviceId: string, current?: () => boolean): Promise<number> {
+    const client = this.getClient(accountId);
+    if (!client) {
+      songloft.log.warn('[MinaService] muteForTakeover: no client for account: ' + accountId);
+      return 0;
+    }
+    const key = this.playbackKey(accountId, deviceId);
+    const previous = this.takeoverMutes.get(key);
+    // 已有活着的会话：沿用其代号与原音量，避免新请求重新建会话，把恢复基准覆盖成 0。
+    if (previous && !previous.restored) {
+      await previous.ready;
+      return previous.originalVolume >= 0 ? previous.generation : 0;
+    }
+
+    const generation = Date.now() + Math.floor(Math.random() * 1000);
+    let resolveReady!: () => void;
+    const ready = new Promise<void>(resolve => { resolveReady = resolve; });
+    const timer = setTimeout(() => {
+      void this.unmuteForTakeover(accountId, deviceId, generation);
+    }, TAKEOVER_MUTE_TIMEOUT_MS);
+    // 兜底定时器不应阻止进程退出（插件常驻进程无影响，测试里避免挂起）。
+    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+    // 同步占位：让并发的推歌能发现会话并等待 ready，避免静音晚于推歌把歌闷住。
+    const session: TakeoverMute = { generation, originalVolume: -1, ready, timer, restored: false };
+    this.takeoverMutes.set(key, session);
+
+    try {
+      const volume = await client.getVolume(deviceId);
+      if (volume < 0) {
+        songloft.log.warn('[MinaService] muteForTakeover: volume unknown, skip mute for ' + deviceId);
+        clearTimeout(timer);
+        if (this.takeoverMutes.get(key) === session) this.takeoverMutes.delete(key);
+        resolveReady();
+        return 0;
+      }
+      if (current?.() === false) {
+        clearTimeout(timer);
+        if (this.takeoverMutes.get(key) === session) this.takeoverMutes.delete(key);
+        resolveReady();
+        return 0;
+      }
+      const ok = await client.setVolume(deviceId, 0);
+      if (!ok) {
+        songloft.log.warn('[MinaService] muteForTakeover: set volume 0 failed for ' + deviceId);
+        clearTimeout(timer);
+        if (this.takeoverMutes.get(key) === session) this.takeoverMutes.delete(key);
+        resolveReady();
+        return 0;
+      }
+      session.originalVolume = volume;
+      songloft.log.warn(`[MinaService] muteForTakeover device=${deviceId} volume=${volume} gen=${generation}`);
+      return generation;
+    } catch (e) {
+      songloft.log.warn('[MinaService] muteForTakeover failed: ' + String(e));
+      clearTimeout(timer);
+      if (this.takeoverMutes.get(key) === session) this.takeoverMutes.delete(key);
+      resolveReady();
+      return 0;
+    } finally {
+      resolveReady();
+    }
+  }
+
+  /**
+   * 推歌前恢复当前设备的活跃静音会话（不校验代号——调用方就是要恢复"这一次的静音"）。
+   * 无会话时是空操作，因此定时播放、续播等无关路径误调也不会改动用户音量。
+   * 先等静音 ready，避免静音动作尚未完成时恢复，导致音量反过来被压成 0。
+   */
+  async restoreActiveMute(accountId: string, deviceId: string): Promise<boolean> {
+    const session = this.takeoverMutes.get(this.playbackKey(accountId, deviceId));
+    if (!session) return false;
+    await session.ready;
+    return this.unmuteForTakeover(accountId, deviceId, session.generation);
+  }
+
+  /**
+   * 恢复物理静音前的音量。仅在代号与当前会话匹配时生效，保证旧请求的恢复不会解除
+   * 后一条点歌建立的静音。幂等：同一会话重复调用只恢复一次。
+   * 先等会话 ready——兜底恢复可能早于静音完成。
+   */
+  async unmuteForTakeover(accountId: string, deviceId: string, generation: number): Promise<boolean> {
+    if (!generation) return false;
+    const key = this.playbackKey(accountId, deviceId);
+    const session = this.takeoverMutes.get(key);
+    if (!session || session.restored || session.generation !== generation) return false;
+    await session.ready;
+    // ready 之后会话可能已被超时或并发恢复清除，重新检查。
+    if (session.restored || this.takeoverMutes.get(key) !== session) return false;
+    session.restored = true;
+    clearTimeout(session.timer);
+    this.takeoverMutes.delete(key);
+    const client = this.getClient(accountId);
+    if (!client || session.originalVolume < 0) return false;
+    try {
+      const ok = await client.setVolume(deviceId, session.originalVolume);
+      songloft.log.warn(`[MinaService] unmuteForTakeover device=${deviceId} volume=${session.originalVolume} gen=${generation} ok=${ok}`);
+      return ok;
+    } catch (e) {
+      songloft.log.warn('[MinaService] unmuteForTakeover failed: ' + String(e));
+      return false;
+    }
   }
 
   // ===== TTS =====

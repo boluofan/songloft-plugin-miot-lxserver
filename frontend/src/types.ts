@@ -47,6 +47,7 @@ export interface MiotConfig {
   indicator_light_enabled: boolean;
   interrupt_tts_hint_enabled: boolean;
   interrupt_tts_hint_text: string;
+  interrupt_mute_enabled: boolean;
   play_announcement_enabled: boolean;
   play_announcement_template: string;
   play_announcement_wait_mode: string;

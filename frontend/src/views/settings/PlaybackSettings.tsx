@@ -394,8 +394,20 @@ export default function PlaybackSettings(props: any) {
       <SlDisclosure
         title="高级语音衔接"
         icon="record_voice_over"
-        description="配置搜索提示、播放公告和智能续播。"
+        description="配置抢占方式、搜索提示、播放公告和智能续播。"
       >
+        <SettingRow
+          title="静音抢占"
+          subtitle="点歌时立刻把音量压到 0，压住官方回答，推歌前恢复"
+        >
+          <SlSwitch
+            aria-label="静音抢占"
+            modelValue={vm.state.config.interrupt_mute_enabled}
+            onUpdateModelValue={($event: any) => {
+              vm.setSwitch('interrupt_mute_enabled', $event);
+            }}
+          ></SlSwitch>
+        </SettingRow>
         <SettingRow title="搜索提示播报" subtitle="语音搜索时先播报提示文字">
           <SlSwitch
             aria-label="搜索提示播报"

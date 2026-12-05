@@ -57,6 +57,7 @@ const defaultConfig: MiotConfig = {
   indicator_light_enabled: false,
   interrupt_tts_hint_enabled: false,
   interrupt_tts_hint_text: "正在搜索，请稍候",
+  interrupt_mute_enabled: true,
   play_announcement_enabled: false,
   play_announcement_template: "即将播放{artist}的{song}",
   play_announcement_wait_mode: "auto",

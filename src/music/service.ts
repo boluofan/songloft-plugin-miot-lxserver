@@ -292,6 +292,20 @@ export class MusicCommandService {
 
   // ===== 公开方法 =====
 
+  /**
+   * 物理静音抢占：收到明确点歌请求时立即把音箱音量压到 0（由 dispatcher 最早调用）。
+   * 返回会话代号；0 表示未静音。必须在推歌前或失败时用 unmuteForTakeover 恢复。
+   * 可选链兜底测试里的简化 mock。
+   */
+  muteForTakeover(accountId: string, deviceId: string, current?: () => boolean): Promise<number> {
+    return this.minaService.muteForTakeover(accountId, deviceId, current);
+  }
+
+  /** 恢复物理静音抢占的音量；由 dispatcher 在所有退出路径兜底调用。 */
+  unmuteForTakeover(accountId: string, deviceId: string, generation: number): Promise<boolean> {
+    return this.minaService.unmuteForTakeover(accountId, deviceId, generation);
+  }
+
   /** 启用/禁用语音口令引擎 */
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
@@ -1912,7 +1926,7 @@ export class MusicCommandService {
   ): Promise<PlayedSong | null> {
     const local = await this.findLocalSongCandidate(searchTerm);
     if (local) {
-      return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId);
+      return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId, true);
     }
 
     songloft.log.warn(`[MusicCommandService] Song not found locally: ${songName}, trying online search`);
@@ -1920,7 +1934,7 @@ export class MusicCommandService {
     if (!external) {
       return null;
     }
-    return await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId);
+    return await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId, true);
   }
 
   private async executePlaySongExternalFirst(
@@ -1933,7 +1947,7 @@ export class MusicCommandService {
   ): Promise<PlayedSong | null> {
     const external = await this.findExternalSongCandidate(songName, hint);
     if (external) {
-      const played = await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId);
+      const played = await this.playSongCandidate(external, pm, searchTerm, songName, accountId, deviceId, true);
       if (played) {
         return played;
       }
@@ -1944,7 +1958,7 @@ export class MusicCommandService {
     if (!local) {
       return null;
     }
-    return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId);
+    return await this.playSongCandidate(local, pm, searchTerm, songName, accountId, deviceId, true);
   }
 
   /** 并行获取两端候选，按匹配分降序播放；同分优先本地，播放失败复用剩余候选。 */
@@ -1989,7 +2003,7 @@ export class MusicCommandService {
         songloft.log.warn(`[MusicCommandService] Parallel fallback: source=${failedSource} found a candidate but failed to play, retrying with source=${race.candidate.source} keyword="${songName}"`);
       }
 
-      const played = await this.playSongCandidate(race.candidate, pm, searchTerm, songName, accountId, deviceId);
+      const played = await this.playSongCandidate(race.candidate, pm, searchTerm, songName, accountId, deviceId, true);
       if (played) {
         return played;
       }
@@ -2188,11 +2202,17 @@ export class MusicCommandService {
     requestedSongName: string,
     accountId: string,
     deviceId: string,
+    /** 显式点歌链路：本地命中也要走单曲歌手队列，保证播完续播同歌手歌曲。 */
+    allowArtistQueue = false,
   ): Promise<PlayedSong | null> {
     pm.setAnnounceOnSongChange(true);
 
     switch (candidate.source) {
       case 'local_index': {
+        if (allowArtistQueue && (candidate.loc.artist || '').trim()) {
+          const playedStandalone = await this.playLocalIndexedSongAsStandalone(candidate.loc, pm);
+          if (playedStandalone) return playedStandalone;
+        }
         const playedLoc = await this.playIndexedSong(candidate.loc, pm, candidate.searchTerm ?? searchTerm, requestedSongName);
         return playedLoc ? this.playedSongFromLocation(playedLoc) : null;
       }
@@ -2238,6 +2258,49 @@ export class MusicCommandService {
       playlistName: loc.playlistName,
       songIndex: loc.songIndex,
     };
+  }
+
+  /**
+   * 口令点歌命中本地索引时，改成临时单曲歌手队列播放。
+   *
+   * 原来的 playIndexedSong 会按命中歌单位置整队播放：点「冻结」落在「口令搜索」最后一首，
+   * 播完就没有下一首，同歌手续播钩子（只认临时单曲队列）也不会装。这里先按 id 取回完整
+   * 歌曲，交给 playStandaloneSong 组「命中歌曲 + 曲库同歌手歌曲」的临时队列；本地没有同
+   * 歌手歌曲时，它还会补装在线续播钩子。取歌失败或不可播时回退到原来的歌单播放。
+   */
+  private async playLocalIndexedSongAsStandalone(
+    loc: SongLocation,
+    pm: PlaylistManager,
+  ): Promise<PlayedSong | null> {
+    const artist = (loc.artist || '').trim();
+    if (!loc.songId || !artist) return null;
+    try {
+      const song: any = await songloft.songs.getById(loc.songId);
+      if (!song || !song.url) {
+        songloft.log.warn(`[MusicCommandService] Indexed song not playable standalone id=${loc.songId}`);
+        return null;
+      }
+      const standalone: StandaloneSongCandidate = {
+        id: song.id ?? loc.songId,
+        url: song.url,
+        title: song.title || loc.songTitle,
+        artist: song.artist || artist,
+        album: song.album,
+        type: song.type,
+        duration: song.duration,
+      };
+      const played = await this.playStandaloneSong(standalone, pm);
+      if (!played) return null;
+      songloft.log.info(`[MusicCommandService] Local song uses artist queue: "${standalone.title}" - ${standalone.artist} id=${standalone.id}`);
+      return {
+        songId: standalone.id,
+        songName: standalone.title,
+        artist: standalone.artist,
+      };
+    } catch (e) {
+      songloft.log.warn(`[MusicCommandService] Build standalone from indexed song failed id=${loc.songId}: ${String(e)}`);
+      return null;
+    }
   }
 
   /**
