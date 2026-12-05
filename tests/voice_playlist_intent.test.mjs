@@ -47,6 +47,7 @@ function loadSource(path, dependencies = {}) {
 }
 
 const { IndexingManager } = loadSource('../src/indexing/manager.ts', {
+  '../utils/chinese_number': load('../src/utils/chinese_number.ts'),
   './voice_index': load('../src/indexing/voice_index.ts'),
   './segmenter': loadSource('../src/indexing/segmenter.ts', {
     '../data/pinyin-map': loadSource('../src/data/pinyin-map.ts'),

@@ -99,7 +99,8 @@ const { registerPlaylistHandlers, resolvePlayerStatus, updateDeviceStatusCache }
   '../utils/playlist_membership': { isSongInPlaylist: async () => false },
 });
 const defaults = loadSource('../src/voicecmd/defaults.ts', {});
-const sleepTimer = loadSource('../src/sleep_timer/index.ts', {});
+const chineseNumber = loadSource('../src/utils/chinese_number.ts', {});
+const sleepTimer = loadSource('../src/sleep_timer/index.ts', { '../utils/chinese_number': chineseNumber });
 const conversation = loadSource('../src/conversation/query.ts', {});
 const { MusicCommandService: VoiceEngine } = loadSource('../src/music/service.ts', {
   '../conversation/query': conversation,

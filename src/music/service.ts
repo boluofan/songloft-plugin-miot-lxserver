@@ -1860,10 +1860,6 @@ export class MusicCommandService {
       .replace(/的\s*$/u, '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!cleanAlbum) {
-      songloft.log.warn('[MusicCommandService] play_album: empty album name');
-      return null;
-    }
 
     pm.prepareForNewPlayback();
     try {
@@ -1881,6 +1877,16 @@ export class MusicCommandService {
     }
 
     const started = Date.now();
+    // 只有歌手、没有专辑名（语音解析常见）：不再静默失败，直接播该歌手的在线队列。
+    if (!cleanAlbum) {
+      songloft.log.warn(`[MusicCommandService] play_album: missing album name, fallback to artist "${cleanArtist}"`);
+      if (!cleanArtist) {
+        await this.minaService.textToSpeech(accountId, deviceId, '请告诉我专辑名');
+        return null;
+      }
+      return this.playAlbumArtistFallback(cleanArtist, pm, accountId, deviceId, noImport, started);
+    }
+
     const ttsTask = this.minaService
       .textToSpeech(accountId, deviceId, `正在加载专辑${cleanAlbum}`)
       .catch((e) => { songloft.log.warn('[MusicCommandService] album queue TTS failed: ' + String(e)); });
@@ -1897,10 +1903,44 @@ export class MusicCommandService {
     if (!queue || queue.items.length === 0) {
       songloft.log.warn(`[MusicCommandService] lxserver album queue empty for "${cleanAlbum}" (${Date.now() - started}ms)`);
       await this.minaService.textToSpeech(accountId, deviceId, `没找到专辑${cleanAlbum}`);
+      // 有歌手名时降级为该歌手的歌曲，别让整条口令变成没声音的静默失败。
+      if (cleanArtist) {
+        return this.playAlbumArtistFallback(cleanArtist, pm, accountId, deviceId, noImport, started);
+      }
       return null;
     }
 
     return this.playOnlineQueue(queue, `专辑: ${queue.artistName}`, cleanAlbum, pm, started, 'album');
+  }
+
+  /**
+   * play_album 降级：只有歌手名（或专辑没搜到）时改播该歌手的在线队列。
+   * 与歌手点歌不同，这里不检查 artist_queue_enabled —— 用户已经明确要求播这位歌手的作品。
+   */
+  private async playAlbumArtistFallback(
+    artistName: string,
+    pm: PlaylistManager,
+    accountId: string,
+    deviceId: string,
+    noImport: boolean,
+    started: number,
+  ): Promise<PlayedSong | null> {
+    const ttsTask = this.minaService
+      .textToSpeech(accountId, deviceId, `正在加载歌手${artistName}的歌曲`)
+      .catch((e) => { songloft.log.warn('[MusicCommandService] album fallback TTS failed: ' + String(e)); });
+    const [queue] = await Promise.all([
+      this.queueSearcher.searchArtistQueue(
+        artistName,
+        noImport ? { limit: 10, preResolve: 2 } : { limit: 10, importMode: true },
+      ),
+      ttsTask,
+    ]);
+    if (!queue || queue.items.length === 0) {
+      songloft.log.warn(`[MusicCommandService] play_album fallback artist queue empty for "${artistName}"`);
+      await this.minaService.textToSpeech(accountId, deviceId, `没找到歌手${artistName}的歌曲`);
+      return null;
+    }
+    return this.playOnlineQueue(queue, `歌手: ${queue.artistName}`, artistName, pm, started);
   }
 
   private normalizeSearchPriority(priority: unknown): SearchPriority {

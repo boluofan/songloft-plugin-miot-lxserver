@@ -1,5 +1,7 @@
 /// <reference types="@songloft/plugin-sdk" />
 
+import { chineseToNumber } from '../utils/chinese_number';
+
 export type SleepTimerMode = 'time' | 'songs';
 
 export interface SleepTimerState {
@@ -124,67 +126,6 @@ export class SleepTimer {
   isActive(): boolean {
     return this.active;
   }
-}
-
-/**
- * 中文数字转阿拉伯数字（覆盖语音识别常见输出）
- * 支持 1-9999 范围：个/十/百/千位组合，如 "三百"、"五百二十"、"一千二百三十"。
- */
-function chineseToNumber(text: string): string {
-  const digitMap: Record<string, number> = {
-    '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
-    '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
-  };
-  const digitChars = '零一二两三四五六七八九';
-  // 匹配一段完整的中文数字序列（可含千/百/十/个位），一次性替换为整体数值，
-  // 避免"三百"被拆成"3百"、"一百二"被拆成"12"等问题。
-  const segmentRe = new RegExp(`[${digitChars}十百千]+`, 'g');
-  let result = text.replace(segmentRe, (seg) => {
-    // 段中含 十/百/千 时整段按数值解析（"三百二十" → 320）；
-    // 段中只有个位字符时按位替换（"一二三" 之类识别为逐位读法，避免被误解为 3）。
-    if (/[十百千]/.test(seg)) {
-      const parsed = parseChineseSegment(seg, digitMap);
-      return parsed === null ? seg : String(parsed);
-    }
-    let per = '';
-    for (const ch of seg) per += String(digitMap[ch] ?? ch);
-    return per;
-  });
-  return result;
-}
-
-/**
- * 解析一段纯中文数字（如 "三百二十"、"一千零五"）为整数；无法解析返回 null。
- */
-function parseChineseSegment(seg: string, digitMap: Record<string, number>): number | null {
-  let total = 0;
-  let section = 0;   // 千百十以内的累计
-  let current = 0;   // 当前位的数字
-  let hasUnit = false; // 段内是否出现过 十/百/千 单位
-  for (const ch of seg) {
-    if (ch in digitMap) {
-      current = digitMap[ch];
-    } else if (ch === '十') {
-      section += (current === 0 ? 1 : current) * 10;
-      current = 0;
-      hasUnit = true;
-    } else if (ch === '百') {
-      if (current === 0) return null;
-      section += current * 100;
-      current = 0;
-      hasUnit = true;
-    } else if (ch === '千') {
-      if (current === 0) return null;
-      section += current * 1000;
-      current = 0;
-      hasUnit = true;
-    } else {
-      return null;
-    }
-  }
-  total = section + current;
-  if (total === 0 && !hasUnit) return null;
-  return total;
 }
 
 /**

@@ -9,6 +9,7 @@ import { segmentQuery, toPinyin } from './segmenter';
 import { traditionalToSimplifiedMap } from '../data/traditional-to-simplified-map';
 import { allSongsPlaylist, ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from '../player/library_playlist';
 import { callHostAPI } from '../utils/http';
+import { normalizeChineseDigits } from '../utils/chinese_number';
 
 // ===== 类型定义 =====
 
@@ -308,15 +309,6 @@ const ARTIST_SONGS_PAGE_LIMIT = 100000;
 /** 进程内拼音缓存：跨 refresh 复用，避免同一歌手/歌名反复转拼音。 */
 const PINYIN_CACHE_LIMIT = 20000;
 
-const CHINESE_DIGIT_MAP: Record<string, string> = {
-  '〇': '0', '零': '0', '一': '1', '二': '2', '三': '3',
-  '四': '4', '五': '5', '六': '6', '七': '7', '八': '8', '九': '9',
-  '两': '2',
-};
-
-function normalizeChineseDigits(s: string): string {
-  return Array.from(s).map(ch => CHINESE_DIGIT_MAP[ch] ?? ch).join('');
-}
 const pinyinCache = new Map<string, string>();
 
 /** query 分词结果（token + 预转拼音，len<2 的 token 拼音留空不参与拼音匹配） */

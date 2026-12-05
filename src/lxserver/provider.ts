@@ -12,6 +12,7 @@ import { buildSongRef } from './ref';
 import { normalizeLyric } from './lyric';
 import type { LyricPayload } from './lyric';
 import type { OnlineSearchResult } from '../voicecmd/online_searcher';
+import { arabicToChineseNumberText, chineseToNumber } from '../utils/chinese_number';
 
 /** 与 online_searcher 的 hint 对齐 */
 export interface LXSearchHint {
@@ -25,6 +26,48 @@ function normalizeText(value: string): string {
   return String(value ?? '')
     .toLowerCase()
     .replace(/[\s（）()\[\]【】「」『』,，。.!！?？:：;；\-_"'《》]/g, '');
+}
+
+/** 歌名匹配归一化：口令「十八」与歌名「18」按同一字符串比较；歌手名不参与归一 */
+function normalizeSongText(value: string): string {
+  return chineseToNumber(normalizeText(value));
+}
+
+/** 专辑候选匹配归一化，与歌名共用同一套数字口径 */
+function normalizeAlbumText(value: string): string {
+  return normalizeSongText(value);
+}
+
+/**
+ * 搜索关键词双向变体：中文数字→阿拉伯数字，阿拉伯数字→逐字/口语两种中文读法。
+ * 用于让「十八」搜到「18」、也让「18」搜到「十八」；名字里没有数字时只返回原文。
+ */
+function searchQueryVariants(value: string): string[] {
+  const query = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!query) return [];
+  const queries = [query];
+  const arabicQuery = chineseToNumber(query);
+  if (!queries.includes(arabicQuery)) queries.push(arabicQuery);
+  for (const positional of [false, true]) {
+    const chineseQuery = arabicToChineseNumberText(arabicQuery, positional);
+    if (!queries.includes(chineseQuery)) queries.push(chineseQuery);
+  }
+  return queries;
+}
+
+/** 多关键词变体的结果合并：按变体顺序保留，同一 source+id 只留首次出现 */
+function mergeTrackGroups(groups: LXTrack[][]): LXTrack[] {
+  const out: LXTrack[] = [];
+  const seen = new Set<string>();
+  for (const group of groups) {
+    for (const track of group) {
+      const key = `${track.source}:${track.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(track);
+    }
+  }
+  return out;
 }
 
 /** 双向包含匹配（歌手名常有 "周杰伦 feat.XXX" 等形态） */
@@ -68,7 +111,7 @@ function artistMatchScore(artist: LXArtist, target: string): number {
 function matchScore(track: LXTrack, hint: LXSearchHint | null): number {
   if (!hint) return 50;
   let score = 0;
-  const titleHit = includesLoose(track.name, hint.title);
+  const titleHit = includesLoose(normalizeSongText(track.name), normalizeSongText(hint.title));
   // hint 没给 artist 时，关键词本身可能是歌手名（设置页测试/语音歌手兜底）。
   // 这时歌手字段也应算命中，否则「邓紫棋」会因歌名「唯一」不匹配而被阈值过滤。
   const singerAsTitleHit = !hint.artist && includesLoose(track.singer, hint.title);
@@ -143,24 +186,26 @@ function boardMatchScore(boardName: string, target: string): number {
 }
 
 /**
- * 专辑名匹配分：精确 > 双向包含。
- * 专辑重名很常见（同名专辑、精选集、不同歌手同名专辑），所以给了歌手名提示时
- * 用歌手匹配做加权：歌手也对得上直接拉满，完全对不上的降权，避免选到别人的同名专辑。
+ * 专辑名匹配分：精确 > 双向包含，数字写法归一后再比。
+ * 专辑重名很常见（同名专辑、精选集、不同歌手同名专辑），给了歌手名提示时
+ * 直接淘汰歌手对不上的候选：同名专辑不同歌手的曲目差异很大，降权保留仍会选错。
+ * 源没返回歌手名时无法判定，保留候选按专辑名打分。
  */
 function albumMatchScore(albumName: string, artistName: string, target: string, artistTarget: string): number {
-  const actual = normalizeText(albumName);
-  if (!actual || !target) return 0;
+  const actual = normalizeAlbumText(albumName);
+  const expected = normalizeAlbumText(target);
+  if (!actual || !expected) return 0;
   let score = 0;
-  if (actual === target) score = 100;
-  else if (actual.includes(target) || target.includes(actual)) {
-    score = Math.max(10, 50 - Math.abs(actual.length - target.length) * 2);
+  if (actual === expected) score = 100;
+  else if (actual.includes(expected) || expected.includes(actual)) {
+    score = Math.max(10, 50 - Math.abs(actual.length - expected.length) * 2);
   }
   if (score === 0) return 0;
-  // 没给歌手提示：只按专辑名打分
   if (!artistTarget) return score;
-  // 给了歌手提示：歌手对得上加权、对不上降权（仍保留，靠歌单人也可播）
-  if (includesLoose(artistName, artistTarget)) return score + 200;
-  return Math.max(5, Math.floor(score / 2));
+  const actualArtist = normalizeText(artistName);
+  if (!actualArtist) return score;
+  if (!includesLoose(artistName, artistTarget)) return 0;
+  return score + 200;
 }
 
 /** 直链可播性：音箱（player_play_url）只可靠播放 mp3；其余交给播放链路的转码代理。
@@ -189,6 +234,26 @@ export class LxServerProvider {
     await this.client.ensureAuthReady().catch(() => undefined);
   }
 
+  /**
+   * 单曲搜索：数字写法双向补搜。
+   * 原文失败时让「十八」命中「18」、也让「18」命中「十八」；无数字时只发原文一次请求。
+   * 各变体并发，原文失败仍按原语义抛错交给上层降级，补搜变体失败只记日志。
+   */
+  private async searchAggregateSmart(name: string, timeoutMs?: number): Promise<LXTrack[]> {
+    const queries = searchQueryVariants(name);
+    if (queries.length === 1) return this.client.searchAggregate(queries[0], undefined, timeoutMs);
+    const groups = await Promise.all(queries.map(async (q, index) => {
+      try {
+        return await this.client.searchAggregate(q, undefined, timeoutMs);
+      } catch (e) {
+        if (index === 0) throw e;
+        songloft.log.warn(`[LxServerProvider] digit variant search "${q}" failed: ${String(e)}`);
+        return [];
+      }
+    }));
+    return mergeTrackGroups(groups);
+  }
+
   /** 搜索并返回最佳候选：多源聚合 → hint 打分排序 → 并发解析前几个 → 首个可播即返回 */
   async search(keyword: string, hint: LXSearchHint | null): Promise<OnlineSearchResult | null> {
     this.lastMissReason = null;
@@ -203,9 +268,9 @@ export class LxServerProvider {
         try {
           // voice 点歌若在 search_priority=external_first 时 keyword 可能是 "歌手 歌名" 组合，
           // 先按原词搜；无结果再用 hint.title 兜底（对齐 lxbridge 的 searchWithFallback 思路）。
-          tracks = await this.client.searchAggregate(clean);
-          if (tracks.length === 0 && hint?.title && normalizeText(hint.title) !== normalizeText(clean)) {
-            tracks = await this.client.searchAggregate(hint.title);
+          tracks = await this.searchAggregateSmart(clean);
+          if (tracks.length === 0 && hint?.title && normalizeSongText(hint.title) !== normalizeSongText(clean)) {
+            tracks = await this.searchAggregateSmart(hint.title);
           }
         } catch (e) {
           this.lastMissReason = 'error';
@@ -318,9 +383,9 @@ export class LxServerProvider {
     if (!clean) return [];
     let tracks: LXTrack[];
     try {
-      tracks = await this.client.searchAggregate(clean);
-      if (tracks.length === 0 && hint?.title && normalizeText(hint.title) !== normalizeText(clean)) {
-        tracks = await this.client.searchAggregate(hint.title);
+      tracks = await this.searchAggregateSmart(clean);
+      if (tracks.length === 0 && hint?.title && normalizeSongText(hint.title) !== normalizeSongText(clean)) {
+        tracks = await this.searchAggregateSmart(hint.title);
       }
     } catch (e) {
       songloft.log.warn('[LxServerProvider] lyric candidate search failed: ' + String(e));
@@ -567,9 +632,13 @@ export class LxServerProvider {
     this.lastMissReason = null;
     if (!this.isConfigured()) return null;
     const query = name.replace(/\s+/g, ' ').trim();
-    const target = normalizeText(query);
+    const target = normalizeAlbumText(query);
     if (!target) return null;
     const artistTarget = normalizeText(String(artist ?? '').trim());
+
+    // 与单曲搜索共用同一套双向关键词变体：中文→阿拉伯、阿拉伯→逐字/口语中文。
+    // 没有数字时只发原文一次请求，有数字时最多 4 个变体。
+    const queries = searchQueryVariants(query);
 
     const sources = this.cfg.sources.filter((s) => ALBUM_SOURCES.has(s));
     if (sources.length === 0) {
@@ -580,18 +649,26 @@ export class LxServerProvider {
 
     // 跨源收集候选，按分数挑；同分按配置源顺序（先配的先）。
     const candidates: Array<{ album: LXAlbum; source: string; score: number; order: number }> = [];
+    const seen = new Set<string>();
     let order = 0;
     for (const source of sources) {
-      let albums: LXAlbum[];
-      try {
-        albums = await this.client.searchAlbums(source, query, 10);
-      } catch (e) {
-        songloft.log.warn(`[LxServerProvider] album queue search ${source} failed: ${String(e)}`);
-        continue;
-      }
-      for (const album of albums) {
-        const score = albumMatchScore(album.name, album.artistName, target, artistTarget);
-        if (score > 0) candidates.push({ album, source, score, order: order++ });
+      for (const q of queries) {
+        let albums: LXAlbum[];
+        try {
+          albums = await this.client.searchAlbums(source, q, 10);
+        } catch (e) {
+          songloft.log.warn(`[LxServerProvider] album queue search ${source} failed: ${String(e)}`);
+          continue;
+        }
+        for (const album of albums) {
+          const key = `${source}:${album.id}`;
+          if (seen.has(key)) continue;
+          const score = albumMatchScore(album.name, album.artistName, target, artistTarget);
+          if (score > 0) {
+            seen.add(key);
+            candidates.push({ album, source, score, order: order++ });
+          }
+        }
       }
     }
     if (candidates.length === 0) {

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { parseSongIndex, parseSongsCount, parseTimeDuration } from '../src/sleep_timer/index.ts';
+import { loader } from './chat_loader.mjs';
+
+// 走与源码一致的模块解析（源码用无扩展名相对 import），避免 Node 原生 ESM 找不到 .ts
+const { parseSongIndex, parseSongsCount, parseTimeDuration } = loader()('../src/sleep_timer/index.ts');
 
 globalThis.songloft = {
   log: { info: () => { }, warn: () => { }, error: () => { } },

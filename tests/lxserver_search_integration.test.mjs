@@ -83,6 +83,61 @@ test('内置 lxserver 命中：返回可播直链与 source_data，不发 topone
   assert.ok(requests.every(r => !r.url.includes('.test/search') || r.url.includes('lx.test')), '未调用 topone 源');
 });
 
+test('单曲搜索：口令「十八」双向补搜命中歌名「18」', async t => {
+  const searched = [];
+  const { searcher } = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        const name = new URL(url).searchParams.get('name');
+        searched.push(name);
+        return jsonResp(name === '18' ? [lxSong({ name: '18', songmid: 'right' })] : []);
+      }
+      if (url.includes('/api/music/url')) return jsonResp({ url: 'https://audio.test/a.mp3', type: '320k' });
+      return jsonResp([]);
+    },
+  });
+  const result = await searcher.search('十八', { title: '十八' });
+  assert.ok(result, '中文数字口令应命中阿拉伯数字歌名');
+  assert.equal(result.title, '18');
+  assert.ok(searched.includes('十八') && searched.includes('18'), '原文和补搜都要发出');
+  assert.ok(searched.length <= 4, '变体数量要有上限');
+});
+
+test('单曲搜索：口令「18」双向补搜命中歌名「十八」', async t => {
+  const searched = [];
+  const { searcher } = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        const name = new URL(url).searchParams.get('name');
+        searched.push(name);
+        return jsonResp(name === '十八' ? [lxSong({ name: '十八', songmid: 'right' })] : []);
+      }
+      if (url.includes('/api/music/url')) return jsonResp({ url: 'https://audio.test/a.mp3', type: '320k' });
+      return jsonResp([]);
+    },
+  });
+  const result = await searcher.search('18', { title: '18' });
+  assert.ok(result, '阿拉伯数字口令应命中中文数字歌名');
+  assert.equal(result.title, '十八');
+  assert.ok(searched.includes('18') && searched.includes('十八'), '反向要补搜中文读法');
+});
+
+test('单曲搜索：数字双向补搜不扩散到歌手匹配', async t => {
+  const { searcher } = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        const name = new URL(url).searchParams.get('name');
+        return jsonResp(name === '十八' ? [lxSong({ name: '唯一', singer: '十八' })] : []);
+      }
+      return jsonResp([]);
+    },
+  });
+  assert.equal(await searcher.search('18', { title: '18' }), null, '歌手名不做数字双向匹配');
+});
+
 test('lxserver 未命中时回退 topone 外部源', async t => {
   const toponeSong = { title: '稻香', artist: '周杰伦', url: 'https://topone.test/song.mp3' };
   const { searcher, requests } = fixture(t, {
@@ -539,4 +594,100 @@ test('searchAlbumQueue：首批直链全失败时返回 null', async t => {
     urlHandler: () => jsonResp({ error: '音源解析失败' }, 500),
   });
   assert.equal(await searcher.searchAlbumQueue('范特西'), null);
+});
+
+/** 数字专辑 fixture：只认指定写法的专辑名，用来验证数字归一化是否真的补搜了一次 */
+function digitAlbumFixture(t, { onlyName, albums }) {
+  const searched = [];
+  const built = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        const name = new URL(url).searchParams.get('name');
+        searched.push(name);
+        return jsonResp(name === onlyName ? albums : []);
+      }
+      if (url.includes('/api/music/albumSongs')) {
+        const id = new URL(url).searchParams.get('id');
+        return jsonResp({ list: [lxAlbumSong(1, { album: onlyName })], total: 1, name: onlyName, artistName: '邓紫棋', source: 'wy', id });
+      }
+      if (url.includes('/api/music/url')) return jsonResp({ url: 'https://audio.test/a.mp3', type: '320k' });
+      return jsonResp([]);
+    },
+  });
+  return { ...built, searched };
+}
+
+test('searchAlbumQueue：中文数字「十八」补搜「18」命中数字专辑', async t => {
+  const { queueSearcher: searcher, searched, requests } = digitAlbumFixture(t, {
+    onlyName: '18',
+    albums: [lxAlbum({ id: 'right', name: '18', artistName: '邓紫棋' })],
+  });
+  const queue = await searcher.searchAlbumQueue('十八', { artist: '邓紫棋' });
+  assert.ok(queue, '中文数字写法应命中数字专辑');
+  assert.equal(queue.artistName, '18');
+  assert.ok(searched.includes('十八') && searched.includes('18'), '原文搜不到时补搜阿拉伯数字');
+  assert.ok(searched.length <= 4, '数字变体数量要有上限');
+  assert.match(requests.find(r => r.url.includes('/api/music/albumSongs')).url, /id=right/);
+});
+
+test('searchAlbumQueue：阿拉伯数字「18」补搜「十八」命中中文数字专辑', async t => {
+  const { queueSearcher: searcher, searched } = digitAlbumFixture(t, {
+    onlyName: '十八',
+    albums: [lxAlbum({ id: 'right', name: '十八', artistName: '邓紫棋' })],
+  });
+  const queue = await searcher.searchAlbumQueue('18');
+  assert.ok(queue, '阿拉伯数字写法应命中中文数字专辑');
+  assert.equal(queue.artistName, '十八');
+  assert.ok(searched.includes('18') && searched.includes('十八'), '反向要补搜中文数字读法');
+});
+
+test('searchAlbumQueue：数字归一化覆盖多位数字、逐字读法与口语读法', async t => {
+  let onlyName = '';
+  const searched = [];
+  const { queueSearcher: searcher } = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        const name = new URL(url).searchParams.get('name');
+        searched.push(name);
+        return jsonResp(name === onlyName ? [lxAlbum({ id: 'right', name: onlyName, artistName: '邓紫棋' })] : []);
+      }
+      if (url.includes('/api/music/albumSongs')) return jsonResp({ list: [lxAlbumSong(1)], total: 1 });
+      if (url.includes('/api/music/url')) return jsonResp({ url: 'https://audio.test/a.mp3', type: '320k' });
+      return jsonResp([]);
+    },
+  });
+  const cases = [
+    ['二十', '20'], ['20', '二十'],
+    ['一百零五', '105'], ['105', '一百零五'],
+    ['二零二六', '2026'], ['2026', '二零二六'],
+  ];
+  for (const [spoken, albumName] of cases) {
+    onlyName = albumName;
+    const queue = await searcher.searchAlbumQueue(spoken);
+    assert.ok(queue, `${spoken} 应命中 ${albumName}`);
+    assert.equal(queue.artistName, albumName);
+    assert.ok(searched.includes(albumName), `应补搜到专辑原名 ${albumName}`);
+  }
+});
+
+test('searchAlbumQueue：有歌手提示时同名但歌手对不上的专辑直接淘汰', async t => {
+  const { queueSearcher: searcher, requests } = fixture(t, {
+    lx: lxConfig({ sources: ['wy'] }),
+    handler: (url) => {
+      if (url.includes('/api/music/search')) {
+        return jsonResp([
+          lxAlbum({ id: 'wrong', name: '18', artistName: '某歌手' }),
+          lxAlbum({ id: 'right', name: '十八', artistName: 'G.E.M.邓紫棋' }),
+        ]);
+      }
+      if (url.includes('/api/music/albumSongs')) return jsonResp({ list: [lxAlbumSong(1)], total: 1 });
+      if (url.includes('/api/music/url')) return jsonResp({ url: 'https://audio.test/a.mp3', type: '320k' });
+      return jsonResp([]);
+    },
+  });
+  const queue = await searcher.searchAlbumQueue('十八', { artist: '邓紫棋' });
+  assert.ok(queue);
+  assert.match(requests.find(r => r.url.includes('/api/music/albumSongs')).url, /id=right/, '不能拿同名别人专辑凑数');
 });
