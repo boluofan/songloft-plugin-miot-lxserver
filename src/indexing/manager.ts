@@ -3,7 +3,8 @@
 
 /// <reference types="@songloft/plugin-sdk" />
 
-import { prepareSongMatch } from './song_match';
+import { prepareSongMatch, VOICE_SEARCH_BUDGET_MS } from './song_match';
+import { VoiceSongIndex, type VoiceIndexEntry, type VoiceTrack } from './voice_index';
 import { segmentQuery, toPinyin } from './segmenter';
 import { traditionalToSimplifiedMap } from '../data/traditional-to-simplified-map';
 import { allSongsPlaylist, ALL_SONGS_PLAYLIST_NAME, isAllSongsPlaylist, loadAllSongs } from '../player/library_playlist';
@@ -369,6 +370,42 @@ function normalizeForMatch(s: string): string {
     .replace(/[\s　《》【】「」『』〔〕〈〉（）()\[\]{}，,。.、·!！?？~～—\-_:：;；'"'"…]/g, '');
 }
 
+/** 语音精确索引只需要归一化字段，避免把展示字段也塞进索引。 */
+function voiceTrackOf(song: {
+  id: number;
+  title: string;
+  artist: string;
+  titleLower: string;
+  artistLower: string;
+  albumLower?: string;
+  titlePinyin?: string;
+  artistPinyin?: string;
+}): VoiceTrack {
+  return {
+    id: song.id,
+    title: song.title,
+    artist: song.artist,
+    titleLower: song.titleLower,
+    artistLower: song.artistLower,
+    albumLower: song.albumLower,
+    titlePinyin: song.titlePinyin,
+    artistPinyin: song.artistPinyin,
+  };
+}
+
+/**
+ * 精确语音键：整句归一化值，以及只有一个分词时的该词。
+ * 「周杰伦 青花瓷」整句会命中「歌手+歌名」组合键；「青花瓷」命中歌名键。
+ */
+function voiceExactKeys(query: string): string[] {
+  const whole = normalizeForMatch(query);
+  const tokens = segmentQuery(query).map(normalizeForMatch).filter(Boolean);
+  const keys = new Set<string>();
+  if (whole) keys.add(whole);
+  if (tokens.length > 0 && tokens.every(token => token === tokens[0])) keys.add(tokens[0]);
+  return Array.from(keys);
+}
+
 /** 从「Eric周兴哲」一类双语署名提取完整中文名。 */
 function bilingualArtistChineseName(artist: string): string {
   const match = /^(?:[a-z]+\s*([\u3400-\u9fff]{2,})|([\u3400-\u9fff]{2,})\s*[a-z]+)$/i.exec((artist || '').trim());
@@ -484,6 +521,11 @@ export class IndexingManager {
   private songs: IndexedSong[] = [];
   private playlists: IndexedPlaylist[] = [];
   private playlistSongsCache: Map<number, CachedPlaylistSong[]> = new Map();
+  /** 语音精确索引：曲库快照与歌单快照分开存，歌单位置只挂在歌单条目上。 */
+  private voiceLibrary = new VoiceSongIndex();
+  private voicePlaylists = new VoiceSongIndex();
+  /** 歌单在列表中的顺序，用于精确命中后的位置择优。 */
+  private playlistOrder = new Map<number, number>();
   private lastRefreshTime: number = 0;
   private isRefreshing: boolean = false;
   private indexReady: boolean = false;
@@ -579,6 +621,39 @@ export class IndexingManager {
     return out;
   }
 
+  /** 更新一个歌单在精确索引里的位置；曲库快照不变，只增删 voicePlaylists 的位置。 */
+  private replaceVoicePlaylist(playlistId: number, songs: CachedPlaylistSong[]): void {
+    const previous = new Set<VoiceIndexEntry>();
+    for (const song of this.playlistSongsCache.get(playlistId) ?? []) {
+      const entry = this.voicePlaylists.find(voiceTrackOf(song));
+      if (!entry) continue;
+      entry.positions?.delete(playlistId);
+      previous.add(entry);
+    }
+
+    for (const [songIndex, song] of songs.entries()) {
+      const entry = this.voicePlaylists.add(voiceTrackOf(song), songIndex);
+      entry.positions ??= new Map();
+      entry.positions.set(playlistId, songIndex);
+      previous.delete(entry);
+    }
+    for (const entry of previous) {
+      if (!entry.positions?.size) this.voicePlaylists.delete(entry);
+    }
+    this.playlistSongsCache.set(playlistId, songs);
+  }
+
+  /** 移除已失效歌单的歌单位置，避免精确命中后返回过期位置。 */
+  private removeVoicePlaylist(playlistId: number): void {
+    const empty: VoiceIndexEntry[] = [];
+    for (const entry of this.voicePlaylists.entries) {
+      if (!entry.positions?.delete(playlistId)) continue;
+      if (!entry.positions.size) empty.push(entry);
+    }
+    for (const entry of empty) this.voicePlaylists.delete(entry);
+    this.playlistOrder.delete(playlistId);
+  }
+
   /**
    * 把已不存在的歌单从缓存里剪掉。
    * 增量提交后缓存不再被整体替换，失效条目只能这样显式收敛。
@@ -587,6 +662,7 @@ export class IndexingManager {
     const alive = new Set(playlists.map(p => p.id));
     for (const id of Array.from(this.playlistSongsCache.keys())) {
       if (!alive.has(id)) {
+        this.removeVoicePlaylist(id);
         this.playlistSongsCache.delete(id);
         this.playlistCacheLoadedIds.delete(id);
       }
@@ -616,7 +692,7 @@ export class IndexingManager {
         try {
           const plSongs = (await songloft.playlists.getSongs(pl.id, { limit: 100000, brief: true } as any)) ?? [];
           if (token !== this.playlistCacheToken) return;
-          this.playlistSongsCache.set(pl.id, await this.buildCachedPlaylistSongs(plSongs));
+          this.replaceVoicePlaylist(pl.id, await this.buildCachedPlaylistSongs(plSongs));
           this.playlistCacheLoadedIds.add(pl.id);
           loaded++;
         } catch (e) {
@@ -734,10 +810,19 @@ export class IndexingManager {
         songCount: (pl as any).song_count ?? (pl as any).songCount ?? 0,
       }));
       const newSongs = await this.buildSongIndex(rawSongs);
+      const voiceLibrary = new VoiceSongIndex();
+      newSongs.forEach((song, order) => voiceLibrary.add(voiceTrackOf(song), order));
 
       // 4. 歌曲列表到达后立即 ready；歌单歌曲缓存改为后台加载，避免低配设备长时间阻塞。
       this.playlists = newPlaylists;
       this.songs = newSongs;
+      this.voiceLibrary = voiceLibrary;
+      this.playlistOrder = new Map(newPlaylists.map((pl, order) => [pl.id, order]));
+      // 曲库元数据已更新，歌单快照按当前缓存重建；后续后台加载会逐歌单替换成最新数据。
+      this.voicePlaylists = new VoiceSongIndex();
+      for (const [playlistId, songs] of this.playlistSongsCache) {
+        this.replaceVoicePlaylist(playlistId, songs);
+      }
       this.lastRefreshTime = Date.now();
       this.indexReady = true;
 
@@ -865,14 +950,16 @@ export class IndexingManager {
    * @param query - 搜索关键词
    * @returns 最多10个匹配结果
    */
-  searchSong(query: string, threshold?: number): IndexedSong[] {
+  searchSong(query: string, threshold?: number, deadline?: number): IndexedSong[] {
     if (!query || !query.trim()) return [];
 
     const q = tokenizeQuery(query, threshold);
     if (q.tokens.length === 0) return [];
 
     const scored: ScoredResult<IndexedSong>[] = [];
+    let visited = 0;
     for (const song of this.songs) {
+      if ((visited++ & 127) === 0 && deadline !== undefined && Date.now() >= deadline) break;
       const score = scoreSongTokens(
         q,
         song.titleLower, song.artistLower, song.albumLower,
@@ -1113,6 +1200,75 @@ export class IndexingManager {
     return { index: 0, found: false };
   }
 
+  /** 同一首歌可能出现在多个歌单，按歌单列表顺序 + 歌单内顺序取最靠前的位置。 */
+  private preferredVoicePosition(entries: Iterable<VoiceIndexEntry>): {
+    playlistId: number;
+    songIndex: number;
+    order: number;
+  } | null {
+    let best: { playlistId: number; songIndex: number; order: number } | null = null;
+    for (const entry of entries) {
+      for (const [playlistId, songIndex] of entry.positions ?? []) {
+        const order = this.playlistOrder.get(playlistId);
+        if (order === undefined) continue;
+        if (!best || order < best.order || (order === best.order && songIndex < best.songIndex)) {
+          best = { playlistId, songIndex, order };
+        }
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 精确语音命中：只查「歌名 / 歌手+歌名」键，不逐首打分。
+   * 用曲库快照的元数据评分，再去歌单索引取最佳位置；没有歌单位置时返回 null，
+   * 沿用原有的「独立歌曲路径」语义，不让单曲搜索改变歌手队列与续播行为。
+   */
+  private findExactVoiceLocation(songName: string, threshold: number, deadline: number): SongLocation | null {
+    const keys = voiceExactKeys(songName);
+    if (keys.length === 0) return null;
+
+    const q = tokenizeQuery(songName, threshold);
+    let best: {
+      entry: VoiceIndexEntry;
+      fromLibrary: boolean;
+      score: number;
+      position: { playlistId: number; songIndex: number; order: number };
+    } | null = null;
+
+    for (const fromLibrary of [true, false]) {
+      const index = fromLibrary ? this.voiceLibrary : this.voicePlaylists;
+      for (const entry of index.findExact(keys)) {
+        if (Date.now() >= deadline) break;
+        if (!fromLibrary && this.voiceLibrary.hasEquivalent(entry)) continue;
+        const score = q.voiceScore?.(entry.track.titleLower, entry.track.artistLower) ?? 0;
+        if (score < threshold || (best && score < best.score)) continue;
+        const positions = fromLibrary ? this.voicePlaylists.forSong(entry.track.id) : [entry];
+        const position = this.preferredVoicePosition(positions);
+        if (!position) continue;
+        const candidate = { entry, fromLibrary, score, position };
+        if (!best ||
+          score > best.score ||
+          (score === best.score && position.order < best.position.order) ||
+          (score === best.score && position.order === best.position.order && position.songIndex < best.position.songIndex)) {
+          best = candidate;
+        }
+      }
+    }
+
+    if (!best) return null;
+    const winner = best;
+    const playlist = this.playlists.find(p => p.id === winner.position.playlistId);
+    return {
+      songId: winner.entry.track.id,
+      playlistId: winner.position.playlistId,
+      playlistName: playlist?.name ?? '',
+      songIndex: winner.position.songIndex,
+      songTitle: winner.entry.track.title,
+      artist: winner.entry.track.artist,
+    };
+  }
+
   /**
    * 按歌曲名称模糊匹配，返回歌曲位置信息（歌单ID + 索引）
    * 参考 Go 版本: indexing/manager.go FindSongByName
@@ -1127,12 +1283,23 @@ export class IndexingManager {
     const cacheReady = await this.waitForPlaylistCache();
 
     const startMs = Date.now();
+    const deadline = startMs + VOICE_SEARCH_BUDGET_MS;
+
+    // 语音点歌的常见形态是「歌名」或「歌手+歌名」，先走精确索引，
+    // 命中就不必对全曲库与所有歌单逐首打分（上游 9b1f85c 的核心优化）。
+    if (threshold !== undefined) {
+      const exact = this.findExactVoiceLocation(songName, threshold, deadline);
+      if (exact) {
+        songloft.log.info(`[IndexingManager] findSongByName exact hit (${Date.now() - startMs}ms) → "${exact.songTitle}" by "${exact.artist}" in playlist="${exact.playlistName}"`);
+        return exact;
+      }
+    }
 
     // 分词一次，供全局搜索与歌单内直接评分复用
     const q = tokenizeQuery(songName, threshold);
 
     // 1. 用内存歌曲索引模糊搜索匹配歌曲（按评分降序）
-    const matchedSongs = this.searchSong(songName, threshold);
+    const matchedSongs = this.searchSong(songName, threshold, deadline);
     const matchedSongIds = new Set(matchedSongs.map(s => s.id));
 
     songloft.log.info(`[IndexingManager] findSongByName query="${songName}" indexMatches=${matchedSongs.length}`);
@@ -1144,9 +1311,11 @@ export class IndexingManager {
     let bestDirectLoc: SongLocation | null = null;
     let bestDirectScore = 0;
 
+    let visited = 0;
     for (const pl of this.playlists) {
       const plSongs = this.playlistSongsCache.get(pl.id) ?? [];
       for (let idx = 0; idx < plSongs.length; idx++) {
+        if ((visited++ & 127) === 0 && Date.now() >= deadline) break;
         const s = plSongs[idx];
 
         // a) 全局索引命中
@@ -1736,16 +1905,21 @@ export class IndexingManager {
     } else {
       this.songs.push(entry);
     }
+    const priorVoice = this.voiceLibrary.find(voiceTrackOf(entry));
+    if (priorVoice) this.voiceLibrary.delete(priorVoice);
+    this.voiceLibrary.add(voiceTrackOf(entry), existingIdx >= 0 ? existingIdx : this.songs.length - 1);
 
     if (playlistId !== undefined && playlistId !== null && !Number.isNaN(playlistId)) {
       const cached = this.playlistSongsCache.get(playlistId);
       if (cached && !cached.some(s => s.id === song.id)) {
-        cached.push({
+        const cachedSong: CachedPlaylistSong = {
           id: song.id,
           title, artist, album,
           titleLower, artistLower, albumLower,
           titlePinyin, artistPinyin, albumPinyin,
-        });
+        };
+        cached.push(cachedSong);
+        this.replaceVoicePlaylist(playlistId, cached);
         const pl = this.playlists.find(p => p.id === playlistId);
         if (pl) pl.songCount += 1;
       }

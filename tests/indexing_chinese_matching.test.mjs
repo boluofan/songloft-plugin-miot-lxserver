@@ -84,6 +84,27 @@ for (const [artist, query] of [
   });
 }
 
+test('精确语音命中直接走索引位置，不逐歌单扫描', async () => {
+  const standalone = { id: 1, title: '青花瓷', artist: '周杰伦' };
+  const inPlaylist = { id: 2, title: '青花瓷', artist: '周杰伦' };
+  const filler = { id: 3, title: '其他曲目', artist: '其他歌手' };
+  const manager = await createIndex(
+    [standalone, inPlaylist, filler],
+    new Map([[8, [filler]], [4, [filler, inPlaylist]], [2, [inPlaylist]]]),
+  );
+
+  const get = manager.playlistSongsCache.get.bind(manager.playlistSongsCache);
+  const reads = [];
+  manager.playlistSongsCache.get = id => {
+    reads.push(id);
+    return get(id);
+  };
+
+  const loc = await manager.findSongByName('周杰伦 青花瓷', 70);
+  assert.deepEqual(loc && [loc.songId, loc.playlistId, loc.songIndex], [2, 4, 1]);
+  assert.deepEqual(reads, [], '精确命中不该再遍历歌单缓存逐首打分');
+});
+
 for (const [title, artist, query] of [
   ['愛你一萬年', '劉德華', '爱你一万年'],
   ['爱你一万年', '刘德华', '愛你一萬年'],

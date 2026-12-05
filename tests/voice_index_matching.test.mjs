@@ -28,6 +28,7 @@ function loadSource(path, dependencies = {}) {
 const defaults = loadSource('../src/voicecmd/defaults.ts');
 const sleepTimer = loadSource('../src/sleep_timer/index.ts');
 const { IndexingManager } = loadSource('../src/indexing/manager.ts', {
+  './voice_index': loadDependency('../src/indexing/voice_index.ts'),
   './segmenter': loadSource('../src/indexing/segmenter.ts', {
     '../data/pinyin-map': loadSource('../src/data/pinyin-map.ts'),
   }),

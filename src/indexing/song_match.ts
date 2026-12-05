@@ -4,6 +4,9 @@ import { traditionalToSimplifiedMap } from '../data/traditional-to-simplified-ma
 /** Voice matching score, not a statistical probability. */
 export const DEFAULT_SONG_MATCH_THRESHOLD = 70;
 
+/** 单条语音搜索的本地候选扫描预算，防止大曲库在 QuickJS 里长时间阻塞。 */
+export const VOICE_SEARCH_BUDGET_MS = 6000;
+
 export function normalizeSongMatchThreshold(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.max(0, Math.min(100, value)) : DEFAULT_SONG_MATCH_THRESHOLD;
