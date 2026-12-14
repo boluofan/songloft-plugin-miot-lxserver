@@ -29,6 +29,7 @@ import { createPlayerDetails } from "./player-details";
 import { paletteFromMetadata } from "./player-palette";
 import type { PlayMode, SleepTimerStatus, Song } from "./types";
 import type { LyricLine } from "./lyrics";
+import { normalizeLyricDisplaySetting } from "../../src/config/lyric-display";
 import {
   SlIcon,
   SlEmptyState,
@@ -1248,6 +1249,26 @@ function PlayerLyrics({
     details.lyricLoading,
     details.lyricError,
   );
+  useObservedFields(() => [
+    state.config.lyric_font_size,
+    state.config.lyric_line_spacing,
+  ]);
+  const fontSize = normalizeLyricDisplaySetting(
+    "lyric_font_size",
+    state.config.lyric_font_size,
+  );
+  const linePadding =
+    normalizeLyricDisplaySetting(
+      "lyric_line_spacing",
+      state.config.lyric_line_spacing,
+    ) / 2;
+  const rowStyle = {
+    paddingTop: `${linePadding}px`,
+    paddingBottom: `${linePadding}px`,
+  };
+  const lineHeight = `${fontSize + 10}px`;
+  const textStyle = { fontSize: `${fontSize}px`, lineHeight };
+  const activeTextStyle = { fontSize: `${fontSize + 2}px`, lineHeight };
   const lyrics = details.lyrics.value;
   const lyricError = details.lyricError.value;
   const lyricLoading = details.lyricLoading.value;
@@ -1272,7 +1293,7 @@ function PlayerLyrics({
           .exec();
       } catch {}
     }
-  }, [activeLine, followLyrics]);
+  }, [activeLine, followLyrics, fontSize, linePadding]);
   return (
     <view className="lyrics-panel">
       <scroll-view
@@ -1306,6 +1327,7 @@ function PlayerLyrics({
               "lyric-line",
               activeLine === index && "active",
             ])}
+            style={rowStyle}
             bindtap={
               Number.isFinite(line.time)
                 ? () =>
@@ -1316,7 +1338,9 @@ function PlayerLyrics({
                 : undefined
             }
           >
-            <text>{line.text}</text>
+            <text style={activeLine === index ? activeTextStyle : textStyle}>
+              {line.text}
+            </text>
           </view>
         ))}
       </scroll-view>
