@@ -16,6 +16,7 @@ import { IndexingManager } from '../indexing/manager';
 import { GroupCoordinator } from '../group/coordinator';
 import { URLBuilder } from '../player/url_builder';
 import { AIAnalyzer } from '../voicecmd/ai_analyzer';
+import { hasNonMusicTimerSuffix, hasTimerDelay, shouldIgnoreTimerRequest } from '../voicecmd/timer_intent';
 import { OnlineSearcher } from '../voicecmd/online_searcher';
 import { LxQueueSearcher } from '../voicecmd/lx_queue_searcher';
 import { updateDeviceStatusCache } from '../handlers/playlist';
@@ -283,7 +284,7 @@ export class MusicCommandService {
     this.minaService = minaService;
     this.playlistManagerMap = playlistManagerMap;
     this.indexingManager = indexingManager;
-    this.aiAnalyzer = aiAnalyzer || new AIAnalyzer();
+    this.aiAnalyzer = aiAnalyzer || new AIAnalyzer(() => configManager.getVoiceCommands());
     this.groupCoordinator = groupCoordinator;
     this.onlineSearcher = new OnlineSearcher(configManager, groupCoordinator);
     this.queueSearcher = new LxQueueSearcher(configManager);
@@ -377,9 +378,11 @@ export class MusicCommandService {
     // 引入第二条 AI 调用链，否则一条消息会打两次模型、并把健康度计数算重。
     // AI 未给出明确结果时回退本地，但挡住泛化控制词的非整句命中：
     // 「我困了希望十分钟之后停止播放」里 stop 的「停止播放」不能生效；
-    // 其余本地规则（定时、索引点歌等）照常兜底，不因 AI 不可用而丢失功能。
+    // 上游 delayed 过滤会把这类延时表述改成模糊命中 sleep_timer（keyword「分钟后停止播放」
+    // 并不连续出现在句中），同样要先经 AI 仲裁。精确包含关键词的定时口令仍本地执行。
     const exactRule = ruleResult && normalizeCommandText(query) === normalizeCommandText(ruleResult.keyword);
-    const ambiguousControl = ruleResult && ['stop', 'next', 'previous', 'resume'].includes(ruleResult.command.type) && !exactRule;
+    const exactTimer = ruleResult?.command.type === 'sleep_timer' && query.includes(ruleResult.keyword);
+    const ambiguousControl = ruleResult && ['stop', 'next', 'previous', 'resume', 'sleep_timer'].includes(ruleResult.command.type) && !exactRule && !exactTimer;
     const localAllowed = ruleResult && !ambiguousControl;
     const fixedResult = localAllowed && ruleResult && FIXED_CONTROL_COMMAND_TYPES.has(ruleResult.command.type) ? ruleResult : null;
     if (fixedResult) {
@@ -903,7 +906,9 @@ export class MusicCommandService {
   /** 真实语音与规则测试共用匹配；内置停止仅在所有已启用口令都未命中时兜底。
    *  公开给入口 dispatcher 复用：一次消息只跑一次匹配，结果通过 MessageOptions 透传。 */
   async matchRuleCommand(query: string): Promise<MatchResult | null> {
-    return await this.matchCommand(query) ?? this.matchBuiltinStopCommand(query);
+    if (shouldIgnoreTimerRequest(query)) return null;
+    const delayed = hasTimerDelay(query);
+    return await this.matchCommand(query, delayed) ?? (delayed ? null : this.matchBuiltinStopCommand(query));
   }
 
   /**
@@ -912,14 +917,14 @@ export class MusicCommandService {
    * @param query - 用户说的话
    * @returns 匹配结果，null 表示未匹配
    */
-  private async matchCommand(query: string): Promise<MatchResult | null> {
+  private async matchCommand(query: string, delayed: boolean): Promise<MatchResult | null> {
     const commands = await this.configManager.getVoiceCommands();
     if (commands.length === 0) {
       return null;
     }
 
     const enabledCommands = commands
-      .filter(cmd => cmd.enabled && !isIntercomCommandType(cmd.type))
+      .filter(cmd => cmd.enabled && !isIntercomCommandType(cmd.type) && !(delayed && cmd.type === 'stop'))
       .map(cmd => ({
         cmd,
         priority: COMMAND_PRIORITY[cmd.type] ?? 99,
@@ -964,12 +969,14 @@ export class MusicCommandService {
           if (item.cmd.type === 'play_chart' && !chartMatchHasBoardName(keyword, query.slice(idx + keyword.length))) continue;
           const kwLen = Array.from(keyword).length;
           if (kwLen > bestKeywordLen || (kwLen === bestKeywordLen && item.priority < bestPriority)) {
+            const argument = query.slice(idx + keyword.length).trim();
+            if (item.cmd.type === 'sleep_timer' && hasNonMusicTimerSuffix(keyword, argument)) continue;
             bestKeywordLen = kwLen;
             bestPriority = item.priority;
             bestMatch = {
               command: item.cmd,
               keyword,
-              argument: query.slice(idx + keyword.length).trim(),
+              argument,
             };
           }
         }
@@ -1003,13 +1010,15 @@ export class MusicCommandService {
           (kwLen === bestKeywordLen && m.inserted < bestInserted) ||
           (kwLen === bestKeywordLen && m.inserted === bestInserted && item.priority < bestPriority);
         if (better) {
+          const argument = qRunes.slice(m.lastIdx + 1).join('').trim();
+          if (item.cmd.type === 'sleep_timer' && hasNonMusicTimerSuffix(keyword, argument)) continue;
           bestKeywordLen = kwLen;
           bestInserted = m.inserted;
           bestPriority = item.priority;
           bestMatch = {
             command: item.cmd,
             keyword,
-            argument: qRunes.slice(m.lastIdx + 1).join('').trim(),
+            argument,
           };
         }
       }

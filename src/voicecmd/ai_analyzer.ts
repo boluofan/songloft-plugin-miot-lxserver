@@ -3,11 +3,30 @@
 
 /// <reference types="@songloft/plugin-sdk" />
 
-import type { AIConfig, AIAnalysisResult } from '../types';
+import type { AIConfig, AIAnalysisResult, VoiceCommand } from '../types';
 import { aiChatCompletionsUrl } from '../utils/ai_url';
 import { requestAI } from '../utils/ai_request';
 import { aiRequestHeaders } from '../utils/ai_headers';
 import { canDisableDashScopeThinking } from '../utils/ai_thinking';
+import { hasSleepTimerIntent, hasTimerDelay, shouldIgnoreTimerRequest } from './timer_intent';
+
+const AI_ACTIONS = {
+  play_song: 'name(歌曲名), artist(歌手名)',
+  play_artist: 'artist(歌手名)',
+  play_album: 'name(专辑名), artist(可选，歌手名)',
+  play_chart: 'chart(榜单名)，source(可选，仅当用户点名平台时填 kw/kg/tx/wy/mg 之一)',
+  play_playlist: 'playlist(歌单名)',
+  play_index: 'index(整数,从1起,跳到当前歌单的第N首)',
+  set_play_mode: 'mode=order|random|single|loop|singlePlay(播放模式，singlePlay 表示当前歌曲播完停止)',
+  favorite: 'action=add|remove(收藏/取消收藏当前歌曲)',
+  sleep_timer: 'duration(分钟数,整数)或songs_count(曲目数,整数)，两者只填一个。定时停止播放。',
+  cancel_sleep_timer: '取消定时停止播放',
+  query_sleep_timer: '查询定时停止播放的剩余时间',
+  resume: '继续/恢复播放',
+  next: '下一首',
+  previous: '上一首',
+  stop: '立即停止或暂停播放',
+};
 
 /** AI System Prompt */
 const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSON：{"action":"...","params":{...},"confidence":"high|medium|low"}
@@ -25,7 +44,8 @@ const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSO
 - cancel_sleep_timer: 取消定时停止
 - query_sleep_timer: 查询定时剩余时间
 - resume: 继续/恢复播放
-- next/previous/stop/unknown
+- next/previous/stop
+- unknown: 非音乐口令或无法确定音乐意图，params={}
 
 规则：
 1. "XX的YY"中XX是歌手名则artist=XX,name=YY，否则整句为歌名（如"你的答案"→name）
@@ -38,6 +58,7 @@ const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSO
 8. 含"榜"字的音乐请求（热歌榜/飙升榜/排行榜/榜单等）→action=play_chart，chart填榜单名；这与play_playlist(用户自己的歌单)不同。用户点名了平台时把 source 填成对应别名，并只把榜名填进 chart
 9. 明确要听"专辑/整张专辑/这张专辑"或"XX的《YY》专辑"这类以专辑为单位的请求→action=play_album，name填专辑名；句中带歌手名时同时填 artist
 10. 音量调节（大声/小声/音量调到X/静音等）由音响设备自身处理，不属于插件动作，返回action=unknown
+11. 定时设置、取消和查询只针对停止播放。家居控制、闹钟、提醒与不明确的开关指令返回unknown。仅出现时长不足以判定为sleep_timer，延时请求也不能判为立即stop。
 
 示例：
 周杰伦的晴天→{"action":"play_song","params":{"name":"晴天","artist":"周杰伦"},"confidence":"high"}
@@ -65,14 +86,20 @@ const AI_SYSTEM_PROMPT = `从指令中提取出操作和音乐信息，返回JSO
 继续播放→{"action":"resume","params":{},"confidence":"high"}
 恢复播放→{"action":"resume","params":{},"confidence":"high"}
 播放第300首→{"action":"play_index","params":{"index":300},"confidence":"high"}
-跳到第五十首→{"action":"play_index","params":{"index":50},"confidence":"high"}`;
+跳到第五十首→{"action":"play_index","params":{"index":50},"confidence":"high"}
+10分钟后关闭电视→{"action":"unknown","params":{},"confidence":"low"}
+10分钟后关灯→{"action":"unknown","params":{},"confidence":"low"}
+10分钟后叫我→{"action":"unknown","params":{},"confidence":"low"}`;
 
 /**
  * AI 口令分析器
  * 调用 LLM API 分析用户语音指令，提取操作类型和参数
  */
 export class AIAnalyzer {
-  constructor(private schedule?: (run: () => Promise<AIAnalysisResult>, current: () => boolean, scope: string) => Promise<AIAnalysisResult>) { }
+  constructor(
+    private getVoiceCommands: () => Promise<VoiceCommand[]>,
+    private schedule?: (run: () => Promise<AIAnalysisResult>, current: () => boolean, scope: string) => Promise<AIAnalysisResult>,
+  ) { }
   /**
    * 调用 AI 分析用户语音指令（静默模式，失败返回 null）
    * @param query 用户语音文本
@@ -85,7 +112,7 @@ export class AIAnalyzer {
     }
 
     try {
-      const run = () => this.callAI(query, config);
+      const run = () => this.analyzeCommand(query, config);
       return this.schedule ? await this.schedule(run, current, scope) : await run();
     } catch (e) {
       songloft.log.warn(`[AIAnalyzer] AI analysis failed: ${String(e)}`);
@@ -104,7 +131,26 @@ export class AIAnalyzer {
     if (!config.enabled || !config.api_url || !config.api_key) {
       return null;
     }
-    return await this.callAI(query, config);
+    return await this.analyzeCommand(query, config);
+  }
+
+  private async analyzeCommand(query: string, config: AIConfig): Promise<AIAnalysisResult> {
+    const unknown: AIAnalysisResult = { action: 'unknown', params: {}, confidence: 'low', rawText: query };
+    if (shouldIgnoreTimerRequest(query)) return unknown;
+
+    const result = await this.callAI(query, config);
+    if (typeof result.action !== 'string' || !Object.prototype.hasOwnProperty.call(AI_ACTIONS, result.action)) return unknown;
+    if (result.action === 'sleep_timer' && !hasSleepTimerIntent(query)) return unknown;
+    if (result.action === 'stop' && hasTimerDelay(query)) return unknown;
+
+    // 模型请求期间也可能保存口令表，收到结果后再检查当前开关。
+    const param = result.action === 'set_play_mode' ? result.params.mode
+      : result.action === 'favorite' ? (result.params.action || 'add')
+        : undefined;
+    const commands = await this.getVoiceCommands();
+    const enabled = commands.some(command =>
+      command.enabled && command.type === result.action && (command.param ?? '') === (param ?? ''));
+    return enabled ? result : unknown;
   }
 
   /**

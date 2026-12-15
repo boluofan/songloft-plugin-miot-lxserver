@@ -66,6 +66,7 @@ const { MusicCommandService: VoiceEngine } = loadSource('../src/music/service.ts
   '../memory': {},
   '../sleep_timer': sleepTimer,
   '../voicecmd/defaults': defaults,
+  '../voicecmd/timer_intent': loadSource('../src/voicecmd/timer_intent.ts'),
 });
 
 globalThis.songloft = { log: { info() { }, warn() { }, error() { } } };
@@ -240,6 +241,7 @@ for (const [query, type] of [
   ['停止播放', 'stop'],
   ['随机播放', 'set_play_mode'],
   ['30分钟后停止播放', 'sleep_timer'],
+  ['30分钟后关闭', 'sleep_timer'],
 ]) {
   test(`other fixed controls remain effective: ${query}`, async () => {
     const { engine, actions } = createEngine();
@@ -255,7 +257,7 @@ for (const [keyword, type] of [
   ['播放歌曲', 'play_song'],
   ['播放歌手', 'play_artist'],
 ]) {
-  for (const name of ['继续听', '恢复播放', '下一首', '暂停', '随机播放', '取消收藏歌曲', '30分钟后停止播放', '播放歌曲晴天']) {
+  for (const name of ['继续听', '恢复播放', '下一首', '暂停', '随机播放', '取消收藏歌曲', '30分钟后停止播放', '十分钟后关闭电视', '播放歌曲晴天']) {
     test(`explicit search protects control words in the name through both entries: ${keyword}${name}`, async () => {
       const { engine, actions } = createEngine();
       await handleQuery(engine, `${keyword}${name}`);
