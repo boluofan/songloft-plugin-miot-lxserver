@@ -358,6 +358,9 @@ const TOKEN_FUZZY_MIN_LEN = 2;
 /** 轻量索引构建分片大小：只做字段整理/小写，批量让出 QuickJS VM。 */
 const LIGHT_INDEX_BATCH_SIZE = 300;
 
+/** 冷启动索引刷新失败后的重试间隔。 */
+const INDEX_REFRESH_RETRY_DELAYS_MS = [500, 1_000];
+
 /** 歌单歌曲预拉并发数，避免一次性 Promise.all 压垮低配机器。 */
 const PLAYLIST_FETCH_CONCURRENCY = 3;
 
@@ -616,7 +619,6 @@ export class IndexingManager {
   /** 歌单在列表中的顺序，用于精确命中后的位置择优。 */
   private playlistOrder = new Map<number, number>();
   private lastRefreshTime: number = 0;
-  private isRefreshing: boolean = false;
   private indexReady: boolean = false;
   private lastStandaloneRefreshTime: number = 0;
   private lastPlaylistRefreshTime: number = 0;
@@ -648,6 +650,10 @@ export class IndexingManager {
 
   constructor(configManager?: import('../config/manager').ConfigManager) {
     this.configManager = configManager ?? null;
+  }
+
+  private get isRefreshing(): boolean {
+    return this.pendingRefreshPromise !== null;
   }
 
   private async buildSongIndex(rawSongs: any[]): Promise<IndexedSong[]> {
@@ -864,7 +870,7 @@ export class IndexingManager {
       return this.pendingRefreshPromise;
     }
 
-    const promise = this.doRefresh();
+    const promise = this.refreshWithRetry();
     this.pendingRefreshPromise = promise;
     try {
       return await promise;
@@ -875,8 +881,18 @@ export class IndexingManager {
     }
   }
 
+  private async refreshWithRetry(): Promise<RefreshResult> {
+    const retryDelays = this.indexReady ? [] : INDEX_REFRESH_RETRY_DELAYS_MS;
+    let result = await this.doRefresh();
+    for (const delay of retryDelays) {
+      if (result.success) break;
+      await sleep(delay);
+      result = await this.doRefresh();
+    }
+    return result;
+  }
+
   private async doRefresh(): Promise<RefreshResult> {
-    this.isRefreshing = true;
     try {
       // 1. 获取歌单列表（桥接直接返回数组）
       const rawPlaylists = (await songloft.playlists.list()) ?? [];
@@ -929,8 +945,6 @@ export class IndexingManager {
         this.indexReady = false;
       }
       return { success: false, songCount: this.songs.length, playlistCount: this.playlists.length };
-    } finally {
-      this.isRefreshing = false;
     }
   }
 
@@ -939,17 +953,19 @@ export class IndexingManager {
       return true;
     }
 
-    const deadline = Date.now() + Math.max(0, timeoutMs);
-    if (!this.pendingRefreshPromise) {
-      void this.refresh();
-    }
+    const refresh = this.refresh();
+    if (timeoutMs <= 0) return false;
 
-    while (!this.indexReady && Date.now() < deadline) {
-      const remaining = deadline - Date.now();
-      await sleep(Math.min(100, Math.max(1, remaining)));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+      await Promise.race([refresh, timeout]);
+      return this.indexReady;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-
-    return this.indexReady;
   }
 
   /**
