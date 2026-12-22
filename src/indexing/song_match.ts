@@ -32,10 +32,40 @@ function similarity(a: string[], b: string[]): number {
   return 1 - row[b.length] / Math.max(a.length, b.length);
 }
 
-function fieldScore(query: string, field: string, phonetics: Map<string, string[]>): number {
+/** 纯中文查询命中歌手名时的覆盖率约束：避免「传奇」误命中「凤凰传奇」。 */
+const CJK_ONLY_RE = /^[㐀-䶿一-鿿豈-﫿]+$/;
+
+/**
+ * 歌手名包含查询词时是否允许命中。
+ * 命中完整署名（周杰伦 / 王力宏 中的一位）或双语署名里的完整中文段（Jay周杰伦）仍算命中；
+ * 否则要求查询覆盖歌手名不少于 2/3，避免短歌名只命中长歌手名的一部分。
+ */
+function artistContainmentOK(query: string, field: string, rawArtist: string): boolean {
+  if (!CJK_ONLY_RE.test(query)) return true; // 英文/混合词保留原有包含匹配
+  if (Array.from(query).length < 2) return true;
+  // 原始署名按常见分隔符拆开，任一段完整等于查询即算命中。
+  const segments = new Set<string>([field]);
+  for (const part of (rawArtist || '').split(/[/,，、;；&＆]/u)) {
+    const key = normalize(part);
+    if (key) segments.add(key);
+  }
+  // 双语署名：从连续片段里提取中文段（Jay周杰伦 → 周杰伦）。
+  for (const seg of [...segments]) {
+    for (const run of seg.match(/[㐀-䶿一-鿿豈-﫿]+/gu) ?? []) {
+      if (run) segments.add(run);
+    }
+  }
+  for (const seg of segments) {
+    if (seg === query) return true;
+    if (seg.includes(query) && Array.from(query).length / Array.from(seg).length >= 2 / 3) return true;
+  }
+  return false;
+}
+
+function fieldScore(query: string, field: string, phonetics: Map<string, string[]>, artist = false, rawField = ''): number {
   if (!query || !field) return 0;
   if (query === field) return 100;
-  if (field.includes(query)) return 95;
+  if (field.includes(query)) return artist && !artistContainmentOK(query, field, rawField) ? 0 : 95;
   const q = Array.from(query), f = Array.from(field);
   // A returned short title must cover the requested title, rather than win by substring alone.
   if (query.includes(field)) return 90 * f.length / q.length;
@@ -62,7 +92,7 @@ export function prepareSongMatch(query: string): (title: string, artist: string)
     let total = 0;
     for (const token of tokens) {
       const combined = a && (token === t + a || token === a + t) ? 95 : 0;
-      const score = token === t ? 100 : Math.max(fieldScore(token, t, phonetics), fieldScore(token, a, phonetics) * 0.9, combined);
+      const score = token === t ? 100 : Math.max(fieldScore(token, t, phonetics), fieldScore(token, a, phonetics, true, artist) * 0.9, combined);
       if (score === 0 && Array.from(token).length >= 2) return 0;
       total += score;
     }

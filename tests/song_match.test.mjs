@@ -10,6 +10,19 @@ const { ConfigManager } = load('../src/config/manager.ts');
 const { registerConfigHandlers } = load('../src/handlers/config.ts');
 const { createRouter } = load('../../../toolchain/packages/plugin-sdk/src/index.ts');
 
+test('a short song title does not match part of a longer artist name', () => {
+  assert.equal(songMatchScore('传奇', '传奇', '王菲'), 100);
+  assert.ok(songMatchScore('传奇', '月亮之上', '凤凰传奇') < 70);
+  assert.ok(songMatchScore('传奇', '最炫民族风', '凤凰传奇') < 70);
+  // 完整歌手名、常见简称、多歌手署名和双语署名仍可命中。
+  assert.ok(songMatchScore('凤凰传奇', '月亮之上', '凤凰传奇') >= 70);
+  assert.ok(songMatchScore('杰伦 稻香', '稻香', '周杰伦') >= 70);
+  assert.ok(songMatchScore('周杰伦 稻香', '稻香', '周杰伦 / 王力宏') >= 70);
+  assert.ok(songMatchScore('周杰伦 稻香', '稻香', 'Jay周杰伦') >= 70);
+  assert.ok(songMatchScore('邓紫棋 泡沫', '泡沫', 'G.E.M.邓紫棋') >= 70);
+  assert.ok(songMatchScore('Taylor Swift Love Story', 'Love Story', 'Taylor Swift') >= 70);
+});
+
 test('voice homophones and digits outrank a partial external title without AI', () => {
   for (const query of ['cctv九记录', 'cctv9纪录', 'CCTV9记录']) {
     assert.ok(songMatchScore(query, 'CCTV九纪录') >= 70, query);
