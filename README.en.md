@@ -6,6 +6,8 @@
 
 Common capabilities — device groups, scheduled tasks, voice/AI chat, advanced voice handoff, the Lynx frontend — are identical to upstream and are not repeated here; see the [upstream README](https://github.com/songloft-org/songloft-plugin-miot#readme). [中文](README.md).
 
+On Songloft hosts with the SDK 2.32.0 APIs, open Settings → Devices → [Xiaomi MiPlay](docs/en/miplay.md) to cast to managed speakers or groups. The receiver is built into MIoT and works independently of DLNA.
+
 > "MIoT", "MiHome" and other protocol/product names belong to their respective trademark owners. Names are used only for interoperability and identification; this plugin has no affiliation, authorization or endorsement from those owners.
 
 ## Differences from upstream

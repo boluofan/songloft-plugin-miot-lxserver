@@ -29,6 +29,8 @@ import { IndexingManager } from './indexing/manager';
 import { MemoryService } from './memory';
 import { DLNAReceivers } from './receiver/receivers';
 import { PlaylistSyncService } from './lxserver/playlist_sync';
+import { MiPlayReceiver } from './receiver/miplay';
+import { LIVE_PATH } from './receiver/miplay/wire';
 
 // 导入所有handler注册函数
 import { registerMediaPlayerHandlers } from './handlers/media_players';
@@ -117,6 +119,7 @@ let voiceEngine: VoiceEngine;
 let indexingManager: IndexingManager;
 let memoryService: MemoryService;
 let dlnaReceiver: DLNAReceivers;
+let miPlayReceiver: MiPlayReceiver;
 let aiChat: AIChatService;
 let voiceDispatcher: VoiceDispatcher;
 let playlistSync: PlaylistSyncService;
@@ -285,6 +288,12 @@ async function onInit(): Promise<void> {
   registerMusicSourceHandlers(router, configManager);
   registerGroupHandlers(router, configManager, playlistManagerMap);
   registerProgressGroupHandlers(router, configManager);
+  miPlayReceiver = new MiPlayReceiver(
+    configManager, minaService, playlistManagerMap,
+    (account, device) => voiceDispatcher.invalidateDevice(account, device),
+  );
+  miPlayReceiver.register(router);
+  void miPlayReceiver.init();
   registerMediaPlayerHandlers(
     router, accountManager, configManager, playlistManagerMap, minaService, groupCoordinator,
     (accountId, deviceId) => voiceDispatcher.invalidateDevice(accountId, deviceId),
@@ -357,6 +366,7 @@ async function onDeinit(): Promise<void> {
   voiceDispatcher?.close();
   aiChat?.close();
   voiceEngine?.close();
+  await miPlayReceiver?.close();
   await dlnaReceiver?.close();
   scheduler?.stop();
   conversationMonitor?.stop();
@@ -375,6 +385,7 @@ async function onQueryBusy(): Promise<string> {
   try {
     const reason =
       aiChat?.busyReason() ||
+      miPlayReceiver?.busyReason() ||
       dlnaReceiver?.busyReason() ||
       playlistManagerMap?.busyReason() ||
       '';
@@ -387,6 +398,7 @@ async function onQueryBusy(): Promise<string> {
 }
 
 async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
+  if (req.path.startsWith(LIVE_PATH)) return miPlayReceiver.live(req);
   // Lynx host bridge routes are scoped under /api; preserve existing plugin URLs.
   if (req.path.startsWith('/api/')) req = { ...req, path: req.path.slice(4) };
 
@@ -425,8 +437,10 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     (req.path.startsWith('/groups') ||
       req.path.startsWith('/account') ||
       req.path.includes('/managed'))
-  )
+  ) {
+    await miPlayReceiver.refreshTarget();
     await dlnaReceiver.refresh();
+  }
   return response;
 }
 

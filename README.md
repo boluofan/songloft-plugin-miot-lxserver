@@ -6,6 +6,8 @@
 
 设备分组、定时任务、语音/AI 对话、高级语音衔接、Lynx 前端等**通用能力与上游一致**，本页不再重复，详见[上游 README](https://github.com/songloft-org/songloft-plugin-miot#readme)。[English](README.en.md)。
 
+在支持插件 SDK 2.32.0 的 Songloft 中，打开「设置 → 设备 → [小米妙播](docs/miplay.md)」即可从手机投放到已管理的音箱或分组。接收功能内置于 MIoT，可独立于 DLNA 启停。
+
 > ™️ **商标声明**：本文中提到的 "MIoT" "MiHome" 等协议 / 产品名称均归各自商标权人所有，相关名称的出现仅出于互操作和指示性合理使用目的。本插件**未获得任何商标持有人的授权或背书**，与上述商标持有人**无任何关联**。
 
 ## 与上游的差异

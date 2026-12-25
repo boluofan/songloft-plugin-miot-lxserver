@@ -20,10 +20,13 @@
     "inter-plugin",
     "command",
     "net",
+    "net:listen",
+    "transcode",
     "websocket"
   ],
   "publicPaths": [
-    "/dlna"
+    "/dlna",
+    "/miplay/live"
   ],
   "updateUrl": "https://raw.githubusercontent.com/boluofan/songloft-plugin-miot-lxserver/lxserver/plugin.json",
   "download_url": "https://github.com/boluofan/songloft-plugin-miot-lxserver/releases/download/v1.1.16/miot.jsplugin.zip",
