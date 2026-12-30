@@ -363,6 +363,8 @@ export interface AIAnalysisResult {
   };
   /** AI 置信度 */
   confidence: 'high' | 'medium' | 'low';
+  /** 原始文本中的有效信息片段（AI 分析被拒绝时回填原始语句） */
+  rawText?: string;
 }
 
 // ===== 对话记录 =====
