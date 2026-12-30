@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // 本地发布入口：算版本 → 改 package.json / plugin.json →
 // 提交 → 打 tag → 推送。推送 tag 后由 .github/workflows/release-lxserver.yml 构建并创建 Release。
-// package-lock.json 不动（本仓库约定不入库；npm ci 也不校验它的 version 字段）。
+// package-lock.json 不动：bump 只改 version 字段、不改依赖树，npm ci 不校验顶层 version，
+// 故发版无需改 lock；但升级/增删依赖时必须同步更新并提交 lock（package-lock.json 是入库文件，CI 用 npm ci）。
 //
 // 版本是 semver，与 tag 一致（v1.1.0 ↔ 1.1.0），默认 patch 自增。
 //
@@ -33,8 +34,9 @@ const writeJSON = (path, value) => writeFileSync(join(root, path), JSON.stringif
 if (forced && !tagVersion(`v${forced}`)) throw new Error(`--version 需要 YYYY.M.D.N 形式：${forced}`);
 
 // 打包的是 tag 指向的源码：工作区有未提交改动时，打出来的包会漏掉它们。
-// 两类例外不阻断发布——它们由构建重新生成或按仓库约定不入库，脏着发版不影响产物：
-//   package-lock.json（npm install 的版本号副作用）、src/data/*（prebuild 重写的行尾）。
+// 两类例外不阻断发布——它们脏着不影响 tag 产出的包：
+//   package-lock.json（bump 只改 version 字段，npm ci 不校验顶层 version）、
+//   src/data/*（prebuild 重写的行尾，构建时重新生成）。
 const DIRTY_IGNORED = /(^| )package-lock\.json$|^..? src\/data\//;
 const status = git('status', '--porcelain');
 const ignored = status.split('\n').filter(line => line && DIRTY_IGNORED.test(line));
