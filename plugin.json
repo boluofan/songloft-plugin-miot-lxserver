@@ -29,9 +29,9 @@
     "/miplay/live"
   ],
   "updateUrl": "https://raw.githubusercontent.com/boluofan/songloft-plugin-miot-lxserver/lxserver/plugin.json",
-  "download_url": "https://github.com/boluofan/songloft-plugin-miot-lxserver/releases/download/v1.1.16/miot.jsplugin.zip",
-  "entryHash": "f092e87718eb63c0df6c6a358b7591f6006ef9750187c322231859ea73362fb8",
-  "zipHash": "630161e4d75c0397a850d18d46d7650ed070e551dc2a04f5ddf1534156d0f1ed",
-  "releaseSource": "84174e49ff13adb17f8be7006c3b3290303905b3",
+  "download_url": "https://github.com/boluofan/songloft-plugin-miot-lxserver/releases/download/v1.1.18/miot.jsplugin.zip",
+  "entryHash": "0d42527a68412a2b18013c13d60dcd196fcab442829666196f6eb128917cd0fb",
+  "zipHash": "8ce6e202cfb95b662b90d790654af937fb7827f35de92cd3a1baeb7de5ed4b54",
+  "releaseSource": "fd5f317014566ed1891f8a834444778b0c9067f7",
   "staticHash": false
 }
